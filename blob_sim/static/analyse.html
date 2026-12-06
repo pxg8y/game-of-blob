@@ -3,512 +3,1008 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Blob Life — Analyse-Cockpit (/analyse)</title>
-  <meta name="description" content="Retrospektives Telemetrie-, Zyklus-, Genetik- und Weight-Analyse-Cockpit für Blob Life." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='18' fill='%23041d29'%3EA%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <meta name="color-scheme" content="dark" />
+  <title>Blob Life Century Observatory (/analyse) — OEE v2, Dual Conservation &amp; 48×16 Cortex</title>
+  <meta name="description" content="Century-Scale Biosphere Observatory: 1.-Hauptsatz Energie- &amp; Zero-Loss Mineral-Bilanz, Planetare Epochen, 4-Achsen MODES &amp; Bedau Klasse-3 OEE, Koaleszenz-Phylogenie &amp; MET-Chronik, Kognitives Wachstum &amp; 48×16 Jacobi-Kortex." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2338bdf8'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='18' fill='%2305202e'%3EO%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=21" />
+  <link rel="stylesheet" href="/static/analyse.css?v=21" />
 </head>
 <body class="cockpit-body">
-  <!-- Top Command Header -->
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark" style="background: var(--accent-sky); color: #041d29;">📊</div>
-      <h1>Blob Life Analyse-Cockpit <span class="brand-sub">Zyklus-, Gemeinschafts-, Genetik- &amp; Weight-Telemetrie</span></h1>
-    </div>
+  <a href="#cockpitMain" class="skip-link visually-hidden">Direkt zum Century Observatory springen</a>
 
-    <div class="day-cycle-bar">
-      <div class="day-badge" id="anDayBadge">Tag 1</div>
-      <div class="season-badge" id="anSeasonBadge">🌸 Frühling</div>
-      <div class="time-progress-wrap">
-        <div class="time-phase-label">
-          <span id="anPhaseLabel">☀️ Live-Telemetrie verbunden</span>
-          <span id="anTickLabel">0 / 360</span>
-        </div>
-        <div class="time-progress-track">
-          <div class="time-progress-fill" id="anTimeProgressFill"></div>
-        </div>
+  <header class="cockpit-header topbar">
+    <div class="cockpit-header-left">
+      <a class="hud-btn hud-btn-accent" href="/" aria-label="Zurück zur 2D-Simulations-Arena" title="Zurück zur 2D-Simulations-Arena">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" />
+        </svg>
+        <span class="hud-btn-label">Arena</span>
+      </a>
+
+      <div class="brand">
+        <div class="brand-mark brand-mark--cockpit" aria-hidden="true">O</div>
+        <h1 class="brand-title">Century Observatory</h1>
       </div>
+
+      <span class="hud-divider hud-hide-sm" aria-hidden="true"></span>
+
+      <div class="day-cluster" id="anDayCycleCluster" title="Jahr-, Tages- &amp; Epochen-Status">
+        <span class="year-badge" id="anYearBadge">Jahr 1.0</span>
+        <span class="day-badge" id="anDayBadge">Tag 1</span>
+        <span class="season-badge" id="anSeasonBadge">Frühling</span>
+        <div class="solar-meter" aria-hidden="true">
+          <div class="solar-meter-fill" id="anTimeProgressFill"></div>
+        </div>
+        <span class="visually-hidden" id="anPhaseLabel">Live-Telemetrie wird verbunden</span>
+        <span class="tick-pill" id="anTickLabel">0 / 600</span>
+      </div>
+
+      <button type="button" class="obs-conn-pill obs-conn-pill--warn" id="anConnBadge" title="Verbindungsstatus zur Live-Simulation (Klicken zum Neuverbinden)">
+        <span class="obs-pill-dot" aria-hidden="true"></span>
+        <span id="anConnText">Verbinde…</span>
+      </button>
     </div>
 
     <div class="transport-controls">
-      <a class="btn btn-cockpit-nav" href="/" title="Zurück zur 2D-Simulations-Arena">🗺️ Zurück zur Arena</a>
-      <button class="btn btn-primary" id="anBtnPlayPause" title="Simulation pausieren / fortsetzen">⏸ Pause</button>
-      <button class="btn" id="anBtnStepDay" title="1 Tag vorwärts berechnen">+1 Tag</button>
-      <button class="btn" id="anBtnStep10Days" title="10 Tage im Schnelllauf berechnen">+10 Tage</button>
+      <button type="button" class="hud-btn hud-btn-primary" id="anBtnPlayPause" aria-pressed="true" aria-label="Simulation pausieren" title="Pause / Start">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" />
+        </svg>
+        <span class="hud-btn-label" id="anPlayPauseLabel">Pause</span>
+      </button>
+      <button type="button" class="hud-btn hud-mono" id="anBtnStepDay" aria-label="Einen Tag vorspulen" title="1 Tag vorspulen (+1 Tag)">+1d</button>
+      <button type="button" class="hud-btn hud-mono" id="anBtnStep10Days" aria-label="Zehn Tage vorspulen" title="10 Tage vorspulen (+10 Tage)">+10d</button>
 
-      <div class="speed-group" role="group" aria-label="Simulationsgeschwindigkeit">
-        <button class="speed-btn active" data-speed="1">1x</button>
-        <button class="speed-btn" data-speed="5">5x</button>
-        <button class="speed-btn" data-speed="15">15x</button>
-        <button class="speed-btn" data-speed="45">45x</button>
-        <button class="speed-btn" data-speed="150">150x</button>
-        <button class="speed-btn" data-speed="500">500x</button>
-      </div>
+      <button
+        type="button"
+        class="hud-btn hud-mono"
+        id="anBtnSpeedMenu"
+        popovertarget="anSpeedPopover"
+        aria-expanded="false"
+        aria-label="Simulationsgeschwindigkeit wählen"
+        title="Simulationsgeschwindigkeit wählen"
+      >
+        <span id="anCurrentSpeedLabel">1×</span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </button>
 
-      <button class="btn" id="anBtnExportTelemetry" title="Vollständiges Telemetrie-Logbuch als JSON herunterladen">📥 Telemetrie JSON</button>
-      <button class="btn" id="anBtnExportCsv" title="Tages-Zeitreihen als CSV herunterladen">📊 Tages-CSV</button>
+      <button
+        type="button"
+        class="hud-btn"
+        id="anBtnCheckpoints"
+        aria-label="Checkpoints und gespeicherte Läufe verwalten"
+        title="Checkpoints &amp; Läufe speichern/laden"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+          <polyline points="17 21 17 13 7 13 7 21" /><polyline points="7 3 7 8 15 8" />
+        </svg>
+        <span class="hud-btn-label">Läufe</span>
+      </button>
+
+      <button
+        type="button"
+        class="hud-btn"
+        id="anBtnExportMenu"
+        popovertarget="anExportPopover"
+        aria-expanded="false"
+        aria-label="Telemetrie exportieren"
+        title="Telemetrie exportieren (JSON / CSV)"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        <span class="hud-btn-label">Export</span>
+      </button>
+
+      <button
+        type="button"
+        class="hud-btn hud-icon-btn"
+        id="anBtnGlossary"
+        aria-label="Glossar und Hilfe öffnen (?)"
+        title="Glossar &amp; Hilfe (?)"
+      >
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" /><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" /><line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+      </button>
     </div>
   </header>
 
-  <main class="cockpit-main">
-    <!-- Automated Root-Cause & Rise/Collapse Diagnostic Banner -->
-    <section class="diagnostic-banner" aria-label="Automatische Ursachen-Diagnose">
-      <div class="diagnostic-banner-header">
-        <div class="diagnostic-banner-title">
-          <span>🩺 Automatische Rise-&amp;-Collapse Systemdiagnose</span>
-          <span class="badge-dim" id="diagDaysTrackedBadge">0 Tage erfasst</span>
-        </div>
-        <span style="font-size: 12px; color: var(--text-muted);">
-          Unveränderte Beobachtung der Blob-KI, Gemeinschafts-Aktionen, Genetik &amp; Synapsen-Entwicklung
+  <!-- Cockpit Speed Popover (1x..500x incl. 2x parity with Arena) -->
+  <div id="anSpeedPopover" class="hud-popover" popover="auto">
+    <div class="popover-caption">Simulations-Tempo</div>
+    <div class="speed-group" role="group" aria-label="Simulationsgeschwindigkeit">
+      <button type="button" class="speed-btn active" data-speed="1" aria-pressed="true">1×</button>
+      <button type="button" class="speed-btn" data-speed="2" aria-pressed="false">2×</button>
+      <button type="button" class="speed-btn" data-speed="5" aria-pressed="false">5×</button>
+      <button type="button" class="speed-btn" data-speed="15" aria-pressed="false">15×</button>
+      <button type="button" class="speed-btn" data-speed="45" aria-pressed="false">45×</button>
+      <button type="button" class="speed-btn" data-speed="150" aria-pressed="false">150×</button>
+      <button type="button" class="speed-btn" data-speed="500" aria-pressed="false">500×</button>
+    </div>
+  </div>
+
+  <!-- Cockpit Export Popover (Server-side JSON, 43-col Verification CSV & 80-col Century CSV) -->
+  <div id="anExportPopover" class="hud-popover hud-menu-popover" popover="auto">
+    <div class="popover-caption">Daten-Export</div>
+    <button type="button" class="menu-item-btn" id="anBtnExportTelemetry">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" />
+      </svg>
+      <span>Telemetrie komplett (JSON)</span>
+    </button>
+    <button type="button" class="menu-item-btn" id="anBtnExportCsv">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="9" y1="21" x2="9" y2="9" />
+      </svg>
+      <span>Verification CSV (43 Sp.)</span>
+    </button>
+    <button type="button" class="menu-item-btn" id="anBtnExportCenturyCsv">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="3" y1="15" x2="21" y2="15" /><line x1="9" y1="21" x2="9" y2="9" />
+      </svg>
+      <span>Century CSV (80 Sp.)</span>
+    </button>
+  </div>
+
+  <main class="cockpit-main" id="cockpitMain" tabindex="-1">
+    <!-- Top Persistent Dual Conservation & Century Time-Window Strip -->
+    <section class="obs-conservation-strip" id="conservationStrip" aria-label="Doppel-Erhaltungs-Status und Zeitfenster">
+      <div class="obs-strip-group">
+        <span class="obs-pill obs-pill--ok" id="stripEnergyPill" title="1.-Hauptsatz Energie-Erhaltungsfehler (ΔE): Differenz zwischen Ist- und Soll-Gesamtenergie">
+          <span class="obs-pill-dot" aria-hidden="true"></span>
+          <span id="stripEnergyText">ΔE: 0.0000</span>
+        </span>
+        <span class="obs-pill obs-pill--ok" id="stripMineralPill" title="Zero-Loss Geschlossener Mineral-Kreislauf (ΔM): Massenerhaltung über 7 Reservoirs">
+          <span class="obs-pill-dot" aria-hidden="true"></span>
+          <span id="stripMineralText">ΔM: 0.0000</span>
+        </span>
+        <span class="obs-pill obs-pill--ok" id="stripEpochPill" title="Aktuelle Planetare Klima-Epoche &amp; globale Oberflächentemperatur">
+          <span id="stripEpochText">Epoche: Gemäßigt · 20.0°C · Eis 0%</span>
+        </span>
+        <span class="obs-pill obs-pill--violet" id="stripBedauPill" title="Bedau-Packard-Channon OEE-Klassifikation (Klasse 3 = unbegrenzte offene Evolution)">
+          <span id="stripBedauText">Bedau Klasse 1</span>
         </span>
       </div>
-      <div class="diagnostic-findings-row" id="diagnosticFindingsRow">
-        <div class="diag-chip chip-info">⏳ Sammle Telemetrie-Tagesabschlüsse… Klicke auf <strong>+1 Tag</strong> oder <strong>+10 Tage</strong> für sofortige Zeitreihen-Daten.</div>
-      </div>
-    </section>
 
-    <!-- 8 Telemetry KPI Cards -->
-    <section class="cockpit-kpi-grid" aria-label="Kern-Metriken">
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Population &amp; Peak</span><span>👥</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnPop">100</div>
-        <div class="cockpit-kpi-sub" id="kpiAnPopSub">Peak: 100 · In Siedlung: 0%</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Stämme (Aktiv / Gesamt)</span><span>🏛️</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnTribes">0 / 0</div>
-        <div class="cockpit-kpi-sub" id="kpiAnTribesSub">Häuser: 0 · Sezessionen: 0</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Dominanter Stamm</span><span>👑</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnDominance">0%</div>
-        <div class="cockpit-kpi-sub" id="kpiAnDominanceSub">Noch kein Großstamm</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Kollaps-Zyklen &amp; HoF</span><span>📉</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnCollapses">0</div>
-        <div class="cockpit-kpi-sub" id="kpiAnCollapsesSub">HoF-Notrettungen: 0</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Kritische Magen-Verkäufe</span><span>⚠️</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnStomachSales">0</div>
-        <div class="cockpit-kpi-sub" id="kpiAnStomachSalesSub">Verkauf trotz &lt; Überlebensbedarf</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Tode trotz Gold-Besitz</span><span>🪙💀</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnDeathsWithGold">0</div>
-        <div class="cockpit-kpi-sub" id="kpiAnDeathsWithGoldSub">Fernab: 0 · Depot leer: 0</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Ø Basaler Gen-Verbrauch</span><span>🔥</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnBasalCost">0.060</div>
-        <div class="cockpit-kpi-sub" id="kpiAnBasalCostSub">Speed: 1.00x · Größe: 1.00x</div>
-      </div>
-
-      <div class="cockpit-kpi-card">
-        <div class="cockpit-kpi-label"><span>Gehirn-Diversität &amp; Drift</span><span>🧠</span></div>
-        <div class="cockpit-kpi-value" id="kpiAnBrainDiv">0.000</div>
-        <div class="cockpit-kpi-sub" id="kpiAnBrainDivSub">Drift ab T1: 0.000 · Synapsen: 0</div>
-      </div>
-    </section>
-
-    <!-- Cockpit Navigation Tabs -->
-    <nav class="cockpit-tabs" role="tablist" aria-label="Analyse-Bereiche">
-      <button class="cockpit-tab-btn active" role="tab" aria-selected="true" data-tab="tab-cycles">
-        📈 1. Zyklus- &amp; Kollaps-Diagnose
-      </button>
-      <button class="cockpit-tab-btn" role="tab" aria-selected="false" data-tab="tab-community">
-        🤝 2. Gemeinschafts-Aktionen &amp; Stämme
-      </button>
-      <button class="cockpit-tab-btn" role="tab" aria-selected="false" data-tab="tab-genetics">
-        🧬 3. Genetische Evolution &amp; Metabolismus
-      </button>
-      <button class="cockpit-tab-btn" role="tab" aria-selected="false" data-tab="tab-weights">
-        🧠 4. Weight-Entwicklung &amp; 26×6 Kopplung
-      </button>
-      <button class="cockpit-tab-btn" role="tab" aria-selected="false" data-tab="tab-logs">
-        📜 5. Ereignis- &amp; Tages-Logbuch
-      </button>
-    </nav>
-
-    <!-- =====================================================================
-         TAB 1: ZYKLUS- & KOLLAPS-DIAGNOSE
-         ===================================================================== -->
-    <section class="cockpit-tab-panel active" id="tab-cycles" role="tabpanel">
-      <div class="cockpit-card">
-        <div class="cockpit-card-header">
-          <div>
-            <h2 class="cockpit-card-title">📈 Rise-&amp;-Collapse Master-Timeline (Tages-Chronik)</h2>
-            <p class="cockpit-card-subtitle">
-              Zeigt Populationswellen, Dominanz des größten Stammes, Winter-Phasen (blaue Bänder), erkannte Kollaps-Einbrüche (rote Linien) und Hall-of-Fame Not-Respawns. Fahre mit der Maus über das Diagramm für exakte Tageswerte.
-            </p>
-          </div>
-          <div class="cockpit-controls-inline">
-            <label for="selectCycleChartMode" style="font-size: 12px; color: var(--text-secondary);">Ansicht:</label>
-            <select class="select-input" id="selectCycleChartMode" style="width: auto;">
-              <option value="pop_dominance" selected>Population, Dominanter Stamm &amp; Winter-Bänder</option>
-              <option value="deaths_breakdown">Todesursachen &amp; Hunger-Fallen (Mittag vs. Abend vs. Gold-Besitz)</option>
-              <option value="ecology_depots">Ökologie: Wildnahrung, Haus-Depots &amp; Überweidete Oasen</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="cockpit-canvas-box">
-          <canvas class="cockpit-canvas" id="cycleTimelineCanvas" width="1400" height="320"></canvas>
-        </div>
-        <div class="heatmap-tooltip-bar" id="cycleTimelineHoverReadout">
-          <span>💡 Bewege den Mauszeiger über die Zeitachse, um einen einzelnen Tag im Detail zu inspizieren.</span>
-          <span id="cycleLegendSummary">❄️ Blau = Winter · 🚨 Rot = Kollaps · 🧬 Violett = HoF-Respawn</span>
-        </div>
-      </div>
-
-      <div class="cockpit-card">
-        <div class="cockpit-card-header">
-          <div>
-            <h2 class="cockpit-card-title">🚨 Erkannte Kollaps-Ereignisse &amp; Autopsie-Berichte</h2>
-            <p class="cockpit-card-subtitle">
-              Jeder Bevölkerungseinbruch ≥ 35% vom vorangehenden Peak wird automatisch mit seinen Auslösern (Winter, Überweidung, Monokultur, Magen-Verkäufe, metabolische Kosten) protokolliert.
-            </p>
-          </div>
-          <span class="badge-dim" id="collapseCountBadge">0 Kollapse protokolliert</span>
-        </div>
-        <div class="collapse-cards-list" id="collapseCardsContainer">
-          <div class="empty-state-box">
-            Noch kein Bevölkerungseinbruch ≥ 35% aufgetreten. Sobald ein Rise-&amp;-Collapse-Zyklus stattfindet, erscheint hier die detaillierte Ursachen-Autopsie.
-          </div>
+      <div class="obs-strip-group">
+        <span class="badge-dim" id="stripResolutionBadge" title="Aktive Auflösungsstufe der geladenen Zeitreihe">daily · 0 Pkt</span>
+        <div class="zoom-window-group" role="group" aria-label="Zeitfenster-Zoom für Century-Diagramme">
+          <button type="button" class="zoom-win-btn" data-window="1y" aria-pressed="false" title="Letztes Simulationsjahr (Tagesauflösung)">1J</button>
+          <button type="button" class="zoom-win-btn" data-window="5y" aria-pressed="false" title="Letzte 5 Simulationsjahre">5J</button>
+          <button type="button" class="zoom-win-btn" data-window="25y" aria-pressed="false" title="Letzte 25 Simulationsjahre">25J</button>
+          <button type="button" class="zoom-win-btn" data-window="100y" aria-pressed="false" title="Letzte 100 Simulationsjahre">100J</button>
+          <button type="button" class="zoom-win-btn" data-window="all" aria-pressed="true" title="Gesamter Simulationsverlauf">Alle</button>
         </div>
       </div>
     </section>
 
-    <!-- =====================================================================
-         TAB 2: GEMEINSCHAFTS-AKTIONEN & STAMMES-CHRONIK
-         ===================================================================== -->
-    <section class="cockpit-tab-panel" id="tab-community" role="tabpanel">
-      <div class="cockpit-grid-2">
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">🤝 Gemeinschafts-Aktionen der Blobs pro Tag</h2>
-              <p class="cockpit-card-subtitle">
-                Wie haben die Blobs Nahrung gesammelt, gehandelt, Vorräte geteilt, gekämpft und ihre Siedlungen ausgebaut?
-              </p>
-            </div>
-            <div class="cockpit-controls-inline">
-              <select class="select-input" id="selectCommunityActionMode" style="width: auto;">
-                <option value="trade_ration" selected>Handel, Magen-Notverkäufe &amp; Depot-Rationen</option>
-                <option value="foraging_biomes">Nahrungsernte nach Biom (Wiege / Goldhain / Thermal / Garten)</option>
-                <option value="conflict_settle">Konflikt, Raubzüge, Eroberungen, Sezessionen &amp; Ausbau</option>
-                <option value="action_profile">Neuronales Entscheidungs-Profil (Sprint, Handel, Gruppe, Siedeln)</option>
-              </select>
-            </div>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="communityActionsCanvas" width="760" height="270"></canvas>
-          </div>
-          <div class="chart-legend-row" id="communityActionsLegend"></div>
-        </div>
+    <!-- Aggregation Resolution Banner (shown automatically when decadal/annual rollups active) -->
+    <div class="obs-resolution-notice" id="resolutionNoticeBanner" hidden>
+      <span id="resolutionNoticeText">Aggregierte Langzeit-Auflösung aktiv.</span>
+      <button type="button" class="hud-btn hud-btn-sm" id="btnSwitchDailyWindow">Auf 1J (Tageswerte) wechseln</button>
+    </div>
 
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title" id="tribeDetailTitle">🏛️ Stammes-Lebenszyklus im Detail</h2>
-              <p class="cockpit-card-subtitle">
-                Klicke unten in der Stammes-Tabelle auf einen Stamm (aktiv oder ausgestorben), um seinen Aufstieg, seine Vorräte, Kriege und seinen Kollaps nachzuverfolgen.
-              </p>
-            </div>
-            <span class="badge-dim" id="tribeDetailBadge">Größter Stamm ausgewählt</span>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="tribeDetailCanvas" width="760" height="270"></canvas>
-          </div>
-          <div class="chart-legend-row" id="tribeDetailSummary"></div>
+    <!-- 6-Panel Observatory Tab Bar + Meta Controls -->
+    <div class="cockpit-nav-row">
+      <div class="cockpit-tabs-shell" id="cockpitTabsShell">
+        <div class="cockpit-tabs" role="tablist" aria-label="6 Observatory-Bereiche">
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-conservation" role="tab" aria-selected="true" tabindex="0" data-tab="tab-conservation">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </svg>
+            <span>1. Bilanz (E+M)</span>
+          </button>
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-climate" role="tab" aria-selected="false" tabindex="-1" data-tab="tab-climate">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5" /><line x1="12" y1="1" x2="12" y2="3" /><line x1="12" y1="21" x2="12" y2="23" />
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" /><line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+              <line x1="1" y1="12" x2="3" y2="12" /><line x1="21" y1="12" x2="23" y2="12" />
+            </svg>
+            <span>2. Epochen &amp; Klima</span>
+          </button>
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-oee" role="tab" aria-selected="false" tabindex="-1" data-tab="tab-oee">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            <span>3. MODES &amp; OEE</span>
+          </button>
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-phylogeny" role="tab" aria-selected="false" tabindex="-1" data-tab="tab-phylogeny">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="6" r="3" /><circle cx="18" cy="6" r="3" /><circle cx="12" cy="18" r="3" />
+              <path d="M6 9v3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V9" />
+            </svg>
+            <span>4. Phylogenie &amp; MET</span>
+          </button>
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-growth" role="tab" aria-selected="false" tabindex="-1" data-tab="tab-growth">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 15c6.667-6 13.333 0 20-6" /><path d="M9 22c1.798-1.998 2.518-3.995 2.807-5.993" />
+              <path d="M15 2c-1.798 1.998-2.518 3.995-2.807 5.993" />
+            </svg>
+            <span>5. Wachstum &amp; RQ</span>
+          </button>
+          <button type="button" class="cockpit-tab-btn" id="tab-btn-cortex" role="tab" aria-selected="false" tabindex="-1" data-tab="tab-cortex">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" />
+              <rect x="14" y="14" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" />
+            </svg>
+            <span>6. Kortex 48×16</span>
+          </button>
         </div>
       </div>
 
-      <!-- Full Historical & Active Tribe Table -->
-      <div class="cockpit-card">
-        <div class="cockpit-card-header">
-          <div>
-            <h2 class="cockpit-card-title">📜 Vollständige Stammes-Chronik (Alle aktiven &amp; ausgestorbenen Stämme)</h2>
-            <p class="cockpit-card-subtitle">
-              Zeigt, wann welche Stämme gegründet wurden, warum nach einigen hundert Tagen nur noch ein Stamm übrig bleibt und wie oft dieser selbst kollabiert.
-            </p>
-          </div>
-          <div class="cockpit-controls-inline">
-            <select class="select-input" id="selectTribeFilter" style="width: auto;">
-              <option value="all" selected>Alle Stämme (Aktiv &amp; Ausgestorben)</option>
-              <option value="alive">Nur aktive Stämme</option>
-              <option value="extinct">Nur ausgestorbene Stämme</option>
-            </select>
-          </div>
-        </div>
+      <div class="cockpit-meta-actions">
+        <button type="button" class="hud-btn hud-btn-primary" id="anQuickStepBtn" title="Einen Simulationstag abschließen für sofortige Tages-Telemetrie">
+          +1 Tag simulieren
+        </button>
 
-        <div class="table-wrapper" role="region" aria-label="Stammes-Chronik Tabelle" tabindex="0">
-          <table class="data-table" id="tribesTable">
-            <thead>
-              <tr>
-                <th scope="col">Stamm</th>
-                <th scope="col">Status</th>
-                <th scope="col">Zeitraum</th>
-                <th scope="col">Peak / Aktuell</th>
-                <th scope="col">Häuser Peak</th>
-                <th scope="col">Geburten / Tode</th>
-                <th scope="col">Handel (Magen)</th>
-                <th scope="col">Raids / Eroberungen</th>
-                <th scope="col">Ø Speed · Größe · Cost</th>
-              </tr>
-            </thead>
-            <tbody id="tribesTableBody">
-              <tr>
-                <td colspan="9" style="text-align: center; color: var(--text-muted); padding: 18px;">
-                  Noch keine Stämme gegründet — Häuser schließen sich bei Nachbarschafts-Kontakt zusammen.
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <button type="button" class="hud-btn" id="btnToggleKpiDetails" aria-pressed="false" title="Zusätzliche Detailzeile in der KPI-Leiste ein-/ausblenden">
+          <span>KPI-Details</span>
+        </button>
+
+        <details class="diag-disclosure" id="diagDisclosure">
+          <summary class="diag-summary" title="Automatische Open-Ended OEE- &amp; Doppel-Bilanz-Diagnose öffnen">
+            <span class="status-dot status-info" id="diagStatusDot" aria-hidden="true"></span>
+            <span>Diagnose</span>
+            <span class="badge-dim" id="diagDaysTrackedBadge">0 Tage</span>
+          </summary>
+          <div class="diag-panel" role="region" aria-label="Automatische Open-Ended Systemdiagnose">
+            <div class="diagnostic-findings-row" id="diagnosticFindingsRow">
+              <div class="diag-chip chip-info">Verbinde mit Simulations-Telemetrie… Drücke +1 Tag für erste Tageswerte.</div>
+            </div>
+          </div>
+        </details>
       </div>
-    </section>
+    </div>
 
-    <!-- =====================================================================
-         TAB 3: GENETISCHE EVOLUTION & METABOLISMUS
-         ===================================================================== -->
-    <section class="cockpit-tab-panel" id="tab-genetics" role="tabpanel">
-      <div class="cockpit-grid-asym">
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">🧬 Genetische Evolution &amp; Perzentil-Bänder (p10 – p50 – p90)</h2>
-              <p class="cockpit-card-subtitle">
-                Verfolgt die genetische Drift von Geschwindigkeit (<code>speed</code>), Größe (<code>size</code>), Sichtweite (<code>sense</code>) und dem daraus resultierenden basalen Grundumsatz (<code>_basal_cost</code>).
-              </p>
-            </div>
-            <div class="cockpit-controls-inline">
-              <select class="select-input" id="selectGeneticsMode" style="width: auto;">
-                <option value="all_means" selected>Alle Kern-Gene im Vergleich (Speed / Sicht / Größe / Effizienz)</option>
-                <option value="basal_cost">🔥 Basaler Energieverbrauch (_basal_cost) mit p10–p90 Band</option>
-                <option value="speed">⚡ Speed-Gen (p10 / Median / Mean / p90 Band)</option>
-                <option value="size">💪 Größen-Gen (p10 / Median / Mean / p90 Band)</option>
-                <option value="sense">👁️ Sichtweiten-Gen (p10 / Median / Mean / p90 Band)</option>
-                <option value="gen_age">👶 Generationen-Fortschritt &amp; Ø Lebensalter</option>
-              </select>
-            </div>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="geneticsChartCanvas" width="880" height="310"></canvas>
-          </div>
-          <div class="chart-legend-row" id="geneticsChartLegend"></div>
-        </div>
+    <!-- Single-Row Compact Telemetry Ribbon (8 Century KPIs with Initial Skeleton State) -->
+    <section class="telemetry-ribbon" id="telemetryRibbon" data-expanded="false" aria-label="Kern-Metriken">
+      <div class="ribbon-cell" title="Aktuelle lebende Population, historischer Höchststand und höchste Generation">
+        <div class="ribbon-label">Population</div>
+        <div class="ribbon-value" id="kpiAnPop"><span class="obs-skeleton">000</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnPopSub">Peak: - · Max Gen: -</div>
+      </div>
 
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">🔬 Live Bio-Energetik Scatter (Speed vs. Größe)</h2>
-              <p class="cockpit-card-subtitle">
-                Jeder Punkt ist ein lebender Blob. Oben rechts liegt die metabolische Hochkosten-Zone (<code>speed¹·³⁵ × size¹·¹⁵</code>), die im Winter zu Massen-Hunger führt.
-              </p>
-            </div>
-            <span class="badge-dim" id="scatterCountBadge">100 Blobs</span>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="geneScatterCanvas" width="540" height="310"></canvas>
-          </div>
-          <div class="chart-legend-row">
-            <span class="legend-item"><span class="legend-swatch" style="background: #10b981;"></span>Niedriger Grundumsatz (&lt;0.055)</span>
-            <span class="legend-item"><span class="legend-swatch" style="background: #f59e0b;"></span>Mittlerer Grundumsatz (0.055–0.075)</span>
-            <span class="legend-item"><span class="legend-swatch" style="background: #f43f5e;"></span>Kritischer Grundumsatz (&gt;0.075)</span>
-          </div>
-        </div>
+      <div class="ribbon-cell" title="Bedau-Packard OEE Neuheit (relative Neuerungsrate), ökologische Nischen und 64-Bit Motive">
+        <div class="ribbon-label">OEE Neuheit</div>
+        <div class="ribbon-value" id="kpiAnOee"><span class="obs-skeleton">0.000</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnOeeSub">Nischen: - · 64b Komp.: -</div>
+      </div>
+
+      <div class="ribbon-cell" title="1.-Hauptsatz Gesamt-Systemenergie über alle Boden-, Flora-, Biomasse- und Nest-Reservoirs">
+        <div class="ribbon-label">System-Energie</div>
+        <div class="ribbon-value" id="kpiAnThermo"><span class="obs-skeleton">00.0k</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnThermoSub">ΔE: 0.0000</div>
+      </div>
+
+      <div class="ribbon-cell" title="Geschlossener Zero-Loss Mineral-Kreislauf (M_std über 7 Reservoirs)">
+        <div class="ribbon-label">Mineralien (M)</div>
+        <div class="ribbon-value" id="kpiAnMineral"><span class="obs-skeleton">0.0k</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnMineralSub">ΔM: 0.0000 · Boden: -</div>
+      </div>
+
+      <div class="ribbon-cell" title="Globale Oberflächentemperatur (°C), Eisbedeckung (%) und aktive Klima-Epoche">
+        <div class="ribbon-label">Klima &amp; Eis</div>
+        <div class="ribbon-value" id="kpiAnClimate"><span class="obs-skeleton">20°C</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnClimateSub">Epoche: - · Störungen: 0</div>
+      </div>
+
+      <div class="ribbon-cell" title="Durchschnittlich aktive versteckte Neuronen (H_act) &amp; Newman Spektrale Modularität Q">
+        <div class="ribbon-label">Kortex H / Q</div>
+        <div class="ribbon-value" id="kpiAnCortex"><span class="obs-skeleton">0 / Q</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnCortexSub">Synapsen: - · Baldwin L2: -</div>
+      </div>
+
+      <div class="ribbon-cell" title="Multicellularity Transition Index (MTI) &amp; Klonale Arbeitsteilung (DoL R²)">
+        <div class="ribbon-label">MTI / DoL</div>
+        <div class="ribbon-value" id="kpiAnMet"><span class="obs-skeleton">0.00</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnMetSub">Kolonien: 0 · Max Größe: 1</div>
+      </div>
+
+      <div class="ribbon-cell" title="Red Queen Co-Evolutions-Tempo (V_RQ) &amp; Phylogenetische Tiefe bis zum gemeinsamen Vorfahren (MRCA)">
+        <div class="ribbon-label">Red Queen / MRCA</div>
+        <div class="ribbon-value" id="kpiAnRq"><span class="obs-skeleton">0.00</span></div>
+        <div class="cockpit-kpi-sub" id="kpiAnRqSub">MRCA: 0d · Infiziert: 0%</div>
       </div>
     </section>
 
-    <!-- =====================================================================
-         TAB 4: WEIGHT-ENTWICKLUNG & 26×6 GEHIRN-KOPPLUNG
-         ===================================================================== -->
-    <section class="cockpit-tab-panel" id="tab-weights" role="tabpanel">
-      <div class="cockpit-grid-2">
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">🧭 Evolution der 10 funktionalen Sensor→Aktion Pfade</h2>
-              <p class="cockpit-card-subtitle">
-                Zeigt über die effektive Gewichtsmatrix <code>M = W₀ · W₁ · … · Wₗ</code>, welche Reiz-Reaktions-Ketten die Gemeinschaft im Lauf der Jahrhunderte verstärkt oder verlernt hat.
-              </p>
+    <!-- Single-Cell Grid of 6 Observatory Tab Panels (hidden="until-found" searchable without phantom gaps) -->
+    <div class="cockpit-panels-grid">
+      <!-- ====================================================================== -->
+      <!-- PANEL 1: DUAL CONSERVATION & BIOGEOCHEMISTRY (E + M)                   -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-conservation" role="tabpanel" aria-labelledby="tab-btn-conservation" tabindex="0">
+        <div class="panel-stack">
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">1. Hauptsatz Energie-Bilanz (E) &amp; Geschlossener Mineral-Kreislauf (M)</h2>
+                <p class="cockpit-card-subtitle">Neumaier-kompensierte float64-Buchführung über alle P1–P7 Reservoirs (Ziel: |ΔE| &lt; 1e-9, |ΔM| &lt; 1e-9).</p>
+              </div>
+              <span class="obs-pill obs-pill--ok" id="ledgerStatusBadge">Doppel-Bilanz Geschlossen</span>
             </div>
-            <div class="cockpit-controls-inline">
-              <select class="select-input" id="selectPathwayGroup" style="width: auto;">
-                <option value="core" selected>Kern-Pfade (Nahrung, Heimkehr, Sprint, Handel, Sozial, Siedeln, Ruf)</option>
-                <option value="navigation">Navigation &amp; Umwelt (Oasen-Kompass, Gedächtnis, Hindernis-Fühler)</option>
-                <option value="all">Alle 10 Pfade gleichzeitig</option>
-              </select>
-            </div>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="pathwayChartCanvas" width="760" height="280"></canvas>
-          </div>
-          <div class="chart-legend-row" id="pathwayChartLegend"></div>
-        </div>
 
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">📐 Synaptische Normen, Drift ab Tag 1 &amp; Klon-Diversität</h2>
-              <p class="cockpit-card-subtitle">
-                Sinkt die Gehirn-Diversität (<code>brain_diversity_std</code>) gegen null, handeln alle Blobs wie genetische Klone und laufen synchron in dieselbe Überweidungs-Falle.
-              </p>
+            <div class="ledger-subhead">1.-Hauptsatz Energie-Pools (E_blob)</div>
+            <div class="cockpit-kpi-grid ledger-grid">
+              <div class="stat-box" title="Summe aller aktiven Energie-Speicher im System"><span>System-Energie (Ist)</span><strong id="ledgerSystem">-</strong></div>
+              <div class="stat-box" title="Verfügbare anorganische Boden-Nährstoffe für Pflanzenwachstum"><span>Mineralboden</span><strong id="ledgerNutrients">-</strong></div>
+              <div class="stat-box" title="Organischer Humus-Speicher im Boden"><span>Boden-Humus</span><strong id="ledgerHumus">-</strong></div>
+              <div class="stat-box" title="Unzersetzter Detritus aus Kadavern und verrotteter Flora"><span>Roh-Detritus</span><strong id="ledgerDetritus">-</strong></div>
+              <div class="stat-box" title="In allelopathischen Pflanzen-Toxinen gebundene Energie"><span>Allelopath. Toxine</span><strong id="ledgerChemToxin">-</strong></div>
+              <div class="stat-box" title="Unterirdische Samenbank und Darm-Samen (Endozoochorie)"><span>Samenbank</span><strong id="ledgerSeedBank">-</strong></div>
+              <div class="stat-box" title="Keimlinge, Früchte, Aas, Pilze und Vorrats-Depots"><span>Nahrungs-Pool</span><strong id="ledgerFruits">-</strong></div>
+              <div class="stat-box" title="Körper- und Magen-Energie aller lebenden Blobs"><span>Blob-Biomasse</span><strong id="ledgerBiomass">-</strong></div>
+              <div class="stat-box" title="In Infektionen und Pathogenen gebundene Energie"><span>Pathogen-Pool</span><strong id="ledgerPathogens">-</strong></div>
+              <div class="stat-box" title="Energie-Vorräte in natürlichen Felsen und gebauten Nestern"><span>Felsen &amp; Nester</span><strong id="ledgerNests">-</strong></div>
+              <div class="stat-box" title="Kumulativ durch Photosynthese absorbierte Sonnenenergie"><span>Solar absorbiert (+)</span><strong id="ledgerSolar">-</strong></div>
+              <div class="stat-box" title="Kumulative metabolische Wärmeabgabe (Grundumsatz, Bewegung, Gehirn)"><span>Dissipation gesamt (-)</span><strong id="ledgerDissipation">-</strong></div>
+              <div class="stat-box" title="Transportwärme-Verlust durch vaskulären Nährstofffluss in Kolonien"><span>Vaskuläre Wärme (-)</span><strong id="ledgerVascDiss">-</strong></div>
+              <div class="stat-box" title="Abweichung zwischen Ist-Energie und 1.-Hauptsatz-Sollwert"><span>Bilanz-Drift (ΔE)</span><strong id="ledgerDrift">-</strong></div>
             </div>
-            <div class="cockpit-controls-inline">
-              <select class="select-input" id="selectWeightMetricsMode" style="width: auto;">
-                <option value="drift_diversity" selected>Weight-Drift ab Tag 1, Lern-Tempo &amp; Gehirn-Diversität</option>
-                <option value="layer_norms">Layer-L2-Normen &amp; Mittlerer Gewichtsbetrag |W|</option>
-                <option value="saturation">Synapsen-Sättigung (% |W| &gt; 1.5) &amp; Max-Gewichte</option>
-              </select>
-            </div>
-          </div>
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="weightMetricsCanvas" width="760" height="280"></canvas>
-          </div>
-          <div class="chart-legend-row" id="weightMetricsLegend"></div>
-        </div>
-      </div>
 
-      <div class="cockpit-grid-asym">
-        <!-- Interactive 26x6 Sensor-to-Action Coupling Heatmap with Historical Day Scrubber -->
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">🎛️ Interaktive 26×6 Sensor-zu-Aktion Kopplungs-Heatmap (M = W₀ · … · Wₗ)</h2>
-              <p class="cockpit-card-subtitle">
-                26 Sensor-Inputs (Zeilen) × 6 Aktions-Outputs (Spalten). Nutze den Zeitreise-Regler, um die Gehirn-Kopplung an jedem beliebigen historischen Tag oder als Differenz zu Tag 1 zu untersuchen.
-              </p>
-            </div>
-            <div class="cockpit-controls-inline">
-              <select class="select-input" id="selectHeatmapMode" style="width: auto;">
-                <option value="absolute" selected>Absolute Kopplung M(Tag)</option>
-                <option value="delta_day1">Δ Veränderung seit Tag 1 (M(Tag) − M(Tag 1))</option>
-              </select>
+            <div class="ledger-subhead">Zero-Loss Mineral / Stickstoff-Pools (M_std — 7 Reservoirs)</div>
+            <div class="cockpit-kpi-grid ledger-grid">
+              <div class="stat-box" title="Gesamtmasse aller Mineralien im geschlossenen Kreislauf"><span>System-Mineral (Ist)</span><strong id="mLedgerSystem">-</strong></div>
+              <div class="stat-box" title="Freie anorganische Bodenmineralien (Liebig-Faktor für Flora)"><span>Boden Anorganisch</span><strong id="mLedgerSoilInorg">-</strong></div>
+              <div class="stat-box" title="Organisch gebundene Bodenmineralien in Humus/Detritus"><span>Boden Organisch</span><strong id="mLedgerSoilOrg">-</strong></div>
+              <div class="stat-box" title="Mineral-Vorräte in Felsen und gebauten Nestern"><span>Felsen &amp; Nester (M)</span><strong id="mLedgerRocks">-</strong></div>
+              <div class="stat-box" title="Mineralien in Keimlingen, Früchten, Aas, Pilzen und Depots"><span>Flora &amp; Nahrung (M)</span><strong id="mLedgerFoods">-</strong></div>
+              <div class="stat-box" title="In der Samenbank gebundene Mineralien"><span>Samenbank (M)</span><strong id="mLedgerSeeds">-</strong></div>
+              <div class="stat-box" title="Mineralien in lebenden Blobs und Pathogenen"><span>Blobs &amp; Pathogene (M)</span><strong id="mLedgerBiomass">-</strong></div>
+              <div class="stat-box" title="Massen-Erhaltungsfehler ΔM (Ziel: 0)"><span>Mineral-Drift (ΔM)</span><strong id="mLedgerDrift">-</strong></div>
             </div>
           </div>
 
-          <div class="scrubber-bar">
-            <span style="font-size: 12px; color: var(--text-secondary);">⏱️ Historischer Tag:</span>
-            <input type="range" id="heatmapDaySlider" min="0" max="0" step="1" value="0" />
-            <strong id="heatmapDayLabel" style="font-family: var(--font-mono); color: var(--accent-amber);">Live (Aktuell)</strong>
-          </div>
-
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="couplingHeatmapCanvas" width="860" height="440"></canvas>
-          </div>
-
-          <div class="heatmap-tooltip-bar" id="heatmapHoverReadout">
-            <span>🔍 Fahre mit der Maus über eine Zelle der 26×6 Matrix, um Sensor, Aktion und Kopplungsstärke auszulesen.</span>
-            <span>🟩 Grün = Positiv erregend · 🟥 Rot = Negativ hemmend</span>
-          </div>
-        </div>
-
-        <!-- Live Champion / Selected Blob Neural Topology -->
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title" id="cockpitBrainTitle">🧠 Live Champion-Gehirn Topologie</h2>
-              <p class="cockpit-card-subtitle">
-                Echtzeit-Aktivierung und Synapsen-Struktur des aktuell ausgewählten / erfolgreichsten Blobs.
-              </p>
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Biogeochemische Zeitreihe (E- &amp; M-Reservoirs)</h2>
+              </div>
+              <div class="cockpit-controls-inline">
+                <label for="selectThermoMode" class="control-inline-label">Darstellung:</label>
+                <select class="select-input select-auto" id="selectThermoMode">
+                  <option value="reservoirs" selected>Energie-Pools (Mineralboden, Humus, Detritus, Nahrung, Biomasse, Nester)</option>
+                  <option value="minerals">Mineral-Kreislauf &amp; Drift (System-M, Boden-M, Biomasse-M, ΔM)</option>
+                  <option value="food_stages">Nahrungs-Stadien (Keimlinge, Früchte, Aas, Pilze, Depots)</option>
+                  <option value="fluxes">Bilanz-Flüsse (Solar vs. Dissipation &amp; System-Energie)</option>
+                  <option value="soil_climate">Boden-Sättigung %, Humus, Detritus &amp; Klima-Mult</option>
+                </select>
+              </div>
             </div>
-            <span class="badge-dim" id="cockpitBrainParamBadge">26 → 24 → 24 → 6</span>
+            <div class="cockpit-canvas-box">
+              <canvas class="cockpit-canvas" id="thermoChartCanvas" aria-label="Thermodynamik-Bilanz und Mineral-Kreislauf über die Simulationstage"></canvas>
+            </div>
+            <div class="chart-legend-row" id="thermoChartLegend"></div>
           </div>
 
-          <div class="stat-grid">
-            <div class="stat-box"><span>Stamm</span><strong id="ckInspGroup">-</strong></div>
-            <div class="stat-box"><span>Nahrung / Alter</span><strong id="ckInspFoodAge">-</strong></div>
-            <div class="stat-box"><span>Gold / Überschuss</span><strong id="ckInspMoney">-</strong></div>
-            <div class="stat-box"><span>Gene (Spd/Sns/Siz)</span><strong id="ckInspGenes">-</strong></div>
-          </div>
-
-          <div class="cockpit-canvas-box">
-            <canvas class="cockpit-canvas" id="cockpitNnCanvas" width="460" height="340"></canvas>
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Protokollierte Umwelt-Störungen &amp; Vulkan-Schocks</h2>
+                <p class="cockpit-card-subtitle">Exakte Nährstoffverluste, Energie-Schocks und Epizentren lokaler und planetarer Katastrophen.</p>
+              </div>
+              <span class="badge-dim" id="disturbanceCountBadge">0 Störungen</span>
+            </div>
+            <div class="collapse-cards-list" id="disturbanceCardsContainer">
+              <div class="empty-state-box">Bisher wurden keine ökologischen Störungen protokolliert.</div>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- =====================================================================
-         TAB 5: EREIGNIS- & TAGES-LOGBUCH
-         ===================================================================== -->
-    <section class="cockpit-tab-panel" id="tab-logs" role="tabpanel">
-      <div class="cockpit-grid-asym">
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">📋 Numerisches Tages-Telemetrie-Logbuch</h2>
-              <p class="cockpit-card-subtitle">
-                Alle abgeschlossenen Simulationstage mit Population, Stammes-Dominanz, Geburten, Todesursachen, Handel, Magen-Verkäufen, Genetik und Weight-Drift.
-              </p>
+      <!-- ====================================================================== -->
+      <!-- PANEL 2: PLANETARY EPOCHS & BIOMES                                     -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-climate" role="tabpanel" aria-labelledby="tab-btn-climate" hidden="until-found">
+        <div class="panel-stack">
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Planetarer Epochen-Status (4-Zeitskalen-Klima)</h2>
+                <p class="cockpit-card-subtitle">Tagesgang, Breitengrad-Saisons, ENSO/OU-Rauschen, Milankovitch-Eiszeiten (25 J.) &amp; Vulkan-Winter.</p>
+              </div>
+              <span class="obs-pill obs-pill--ok" id="climateEpochBadge">Gemäßigt</span>
             </div>
-            <span class="badge-dim" id="dailyLogCountBadge">0 Tage</span>
-          </div>
 
-          <div class="table-wrapper" role="region" aria-label="Tages-Telemetrie Tabelle" tabindex="0">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Tag</th>
-                  <th scope="col">Saison</th>
-                  <th scope="col">Pop (In Grp)</th>
-                  <th scope="col">Stämme (Dom %)</th>
-                  <th scope="col">Geb. / Tode (Abend/Gold)</th>
-                  <th scope="col">Handel (Magen / Ration)</th>
-                  <th scope="col">Raids / Upg.</th>
-                  <th scope="col">Ø Speed / Size / Cost</th>
-                  <th scope="col">Weight-Drift / Div.</th>
-                </tr>
-              </thead>
-              <tbody id="dailyLogTableBody">
-                <tr>
-                  <td colspan="9" style="text-align: center; color: var(--text-muted); padding: 18px;">
-                    Noch keine abgeschlossenen Tage in dieser Sitzung — drücke oben auf <strong>+1 Tag</strong> oder <strong>+10 Tage</strong>.
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="cockpit-card">
-          <div class="cockpit-card-header">
-            <div>
-              <h2 class="cockpit-card-title">📣 Chronologisches Ereignis-Protokoll</h2>
-              <p class="cockpit-card-subtitle">
-                Durchsuche und filtere alle Siedlungsgründungen, Eroberungen, Sezessionen, Winter-Einbrüche und Hall-of-Fame Respawns.
-              </p>
+            <div class="obs-kpi-strip">
+              <div class="obs-kpi-tile" title="Aktuelles orbitales Simulationsjahr (1-basiert)"><span>Simulationsjahr</span><strong id="climYearVal">1.0 J</strong></div>
+              <div class="obs-kpi-tile" title="Globale mittlere Oberflächentemperatur"><span>Globale Temp.</span><strong id="climTempVal">20.0 °C</strong></div>
+              <div class="obs-kpi-tile" title="Anteil vereister Fläche auf der Weltkarte"><span>Eisbedeckung</span><strong id="climIceVal">0.0%</strong></div>
+              <div class="obs-kpi-tile" title="Optische Tiefe vulkanischer Aerosole (kühlt das Klima ab)"><span>Vulkan-Staub (τ)</span><strong id="climVolcVal">0.000</strong></div>
+              <div class="obs-kpi-tile" title="Globale Bodenfeuchte (niedrig = Dürre)"><span>Feuchte / Dürre</span><strong id="climMoistVal">0.55</strong></div>
+              <div class="obs-kpi-tile" title="Effektiver solarer Energie-Multiplikator"><span>Solar-Faktor</span><strong id="climSolarVal">1.00×</strong></div>
             </div>
           </div>
 
-          <div class="cockpit-controls-inline">
-            <input type="text" class="text-input" id="eventSearchInput" placeholder="Ereignisse durchsuchen (z.B. Stamm, Winter, Raubzug)…" style="flex: 1;" />
-            <select class="select-input" id="eventCategoryFilter" style="width: auto;">
-              <option value="all" selected>Alle Kategorien</option>
-              <option value="collapse">❄️ Winter / Hunger / HoF-Respawn</option>
-              <option value="tribe">🏛️ Siedlung / Stamm / Fusion</option>
-              <option value="conflict">⚔️ Raubzug / Eroberung / Sezession</option>
-              <option value="upgrade">🏗️ Ausbau / Oase / Migration</option>
-            </select>
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Multi-Jahrhundert Klima-, Eiszeit- &amp; Populations-Zeitreihe</h2>
+              </div>
+              <div class="cockpit-controls-inline">
+                <label for="selectClimateMode" class="control-inline-label">Ansicht:</label>
+                <select class="select-input select-auto" id="selectClimateMode">
+                  <option value="temp_ice" selected>Globale Temperatur (°C), Eisbedeckung (%) &amp; Vulkan-Staub (×20)</option>
+                  <option value="epoch_pop">Temperatur vs. Population &amp; Aussterbe-Marker</option>
+                  <option value="solar_moisture">Klima-Multiplikator, Boden-Sättigung &amp; Biomasse-Trend</option>
+                </select>
+              </div>
+            </div>
+            <div class="cockpit-canvas-box">
+              <canvas class="cockpit-canvas" id="climateTimelineCanvas" aria-label="Multi-Jahrhundert Zeitverlauf von Temperatur, Eisbedeckung und Epochen"></canvas>
+            </div>
+            <div class="heatmap-tooltip-bar" id="climateHoverReadout">
+              <span>Bewege den Mauszeiger über das Epochen-Diagramm für historische Klima- &amp; Eiswerte.</span>
+              <span>Eisblau = Eiszeit · Bernstein/Rot = Treibhaus · Violett = Vulkan-Winter</span>
+            </div>
+            <div class="chart-legend-row" id="climateChartLegend"></div>
           </div>
 
-          <div class="cockpit-event-log" id="cockpitEventLogContainer">
-            <div class="empty-state-box">Verbinde mit Simulations-Log…</div>
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Epochen-Chronik &amp; Refugien-Überblick</h2>
+              </div>
+            </div>
+            <div class="collapse-cards-list" id="climateSummaryCards">
+              <div class="empty-state-box">Sammle erste Klima-Epochen-Daten… Nutze +1d oder +10d.</div>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- PANEL 3: 4-AXIS MODES & BEDAU CLASS-3 OEE                              -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-oee" role="tabpanel" aria-labelledby="tab-btn-oee" hidden="until-found">
+        <div class="panel-stack">
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">4-Achsen MODES &amp; Unbounded 64-Bit Bedau Klasse-3 OEE</h2>
+                <p class="cockpit-card-subtitle">Persistenz-gefiltertes Change, Novelty, Complexity &amp; Ecology (Dolson et al.) sowie unbegrenzte 64-Bit Bedau-Aktivität gegen Wright-Fisher Neutral-Null.</p>
+              </div>
+              <div class="cockpit-controls-inline">
+                <span class="obs-pill obs-pill--violet" id="oeeBedauClassBadge">Bedau Klasse 1</span>
+                <label for="selectOeeMode" class="control-inline-label">Ansicht:</label>
+                <select class="select-input select-auto" id="selectOeeMode">
+                  <option value="modes_4axis" selected>4-Achsen MODES (Change, Novelty, Complexity, Ecology)</option>
+                  <option value="bedau_packard">Unbounded 64-Bit Bedau Aktivität (Real vs. Neutral-Null)</option>
+                  <option value="novelty_niches">Rel. Neuheit, Ökologische Nischen &amp; Shannon H</option>
+                  <option value="pop_cycles">Population, Geburten, Tode &amp; Epochen-Bänder</option>
+                </select>
+              </div>
+            </div>
+            <div class="cockpit-canvas-box">
+              <canvas class="cockpit-canvas" id="oeeTimelineCanvas" aria-label="Zeitverlauf der 4-Achsen MODES und Bedau Klasse-3 OEE-Metriken"></canvas>
+            </div>
+            <div class="heatmap-tooltip-bar" id="oeeHoverReadout">
+              <span>Bewege den Mauszeiger über das Diagramm, um exakte MODES- &amp; OEE-Werte abzulesen.</span>
+              <span id="oeeLegendSummary">Eisblau = Winter/Eiszeit · Bernstein = Störung · Rot = Aussterben</span>
+            </div>
+            <div class="chart-legend-row" id="oeeChartLegend"></div>
+          </div>
+
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">OEE v2 Status, 64-Bit Komponentenraum &amp; Persistenz-Filter</h2>
+              </div>
+              <span class="badge-dim" id="oeeUniqueCompBadge">0 einzigartige 64-Bit Motive</span>
+            </div>
+            <div class="collapse-cards-list" id="oeeStatusContainer">
+              <div class="empty-state-box">Sammle OEE-Fenster-Daten… Ab Tag 1 erscheinen Archiv-, MODES- und Bedau-Auswertungen.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- PANEL 4: COALESCENT PHYLOGENY & MET CHRONICLE                          -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-phylogeny" role="tabpanel" aria-labelledby="tab-btn-phylogeny" hidden="until-found">
+        <div class="panel-stack">
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Koaleszenz-Phylogenie &amp; Linien-Divergenz</h2>
+                <p class="cockpit-card-subtitle" id="phyloSubtitle">Komprimierter Stammbaum lebender Kladen und persistenter Fossil-Linien (MRCA-Tiefe, patristische Distanz, Artbildungs- &amp; Aussterberate).</p>
+              </div>
+              <div class="cockpit-controls-inline">
+                <label for="selectPhyloLimit" class="control-inline-label">Darstellung:</label>
+                <select class="select-input select-auto" id="selectPhyloLimit">
+                  <option value="48" selected>Top 48 Kladen (Übersichtlich)</option>
+                  <option value="120">Top 120 Kladen</option>
+                  <option value="all">Alle geladenen Kladen</option>
+                </select>
+                <span class="badge-dim" id="phyloNodeCountBadge">0 Knoten · 0 Fossilien</span>
+              </div>
+            </div>
+
+            <div class="obs-kpi-strip">
+              <div class="obs-kpi-tile" title="Alter des jüngsten gemeinsamen Vorfahren (Most Recent Common Ancestor) in Tagen"><span>MRCA-Tiefe (Tage)</span><strong id="phyloMrcaDays">0.0 d</strong></div>
+              <div class="obs-kpi-tile" title="Generationen-Tiefe bis zum jüngsten gemeinsamen Vorfahren"><span>MRCA-Tiefe (Gen.)</span><strong id="phyloMrcaGens">0.0</strong></div>
+              <div class="obs-kpi-tile" title="Anzahl persistenter aktiver Abstammungslinien"><span>Persistente Kladen</span><strong id="phyloRichness">0</strong></div>
+              <div class="obs-kpi-tile" title="Mittlerer evolutionärer Abstand zwischen Linienpaaren im Stammbaum"><span>Ø Patristische Dist.</span><strong id="phyloPatristic">0.0 d</strong></div>
+              <div class="obs-kpi-tile" title="Rate persistenter Linien-Aufspaltungen pro Tag"><span>Artbildungsrate / d</span><strong id="phyloSpecRate">0.000</strong></div>
+              <div class="obs-kpi-tile" title="Rate ausgestorbener persistenter Linien pro Tag"><span>Aussterberate / d</span><strong id="phyloExtRate">0.000</strong></div>
+            </div>
+
+            <div class="cockpit-canvas-box">
+              <canvas class="cockpit-canvas" id="phylogenyCanvas" aria-label="Interaktiver Koaleszenz-Stammbaum der lebenden und fossilen Kladen"></canvas>
+            </div>
+            <div class="heatmap-tooltip-bar" id="phyloHoverReadout">
+              <span>Aktive Kladen nach Gilde gefärbt · Gestrichelt = persistente Fossil-Linien.</span>
+              <span>Grün = Herbivor · Orange = Aas · Violett = Saprophyt · Blau = Generalist</span>
+            </div>
+          </div>
+
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Operational MET &amp; Red-Queen Scorecard (6 Übergangs-Indizes)</h2>
+                <p class="cockpit-card-subtitle">Quantitative Erkennung von Major Evolutionary Transitions (Maynard Smith &amp; Szathmáry; Goldsby; Creanza; Odling-Smee).</p>
+              </div>
+            </div>
+            <div class="met-scorecard-grid" id="metScorecardGrid">
+              <div class="met-card" title="Anteil der Biomasse in gekoppelten multizellulären Kolonien mit ≥ 3 Zellen">
+                <div class="met-card-top"><span class="met-card-code">MTI</span><strong class="met-card-val" id="metValMti">0.000</strong></div>
+                <div class="met-card-name">Multicellularity Transition Index</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarMti" style="width: 0%; background: #10b981;"></div></div>
+                <div class="met-card-sub" id="metSubMti">Schwelle ≥ 0.10 · Kolonien ≥ 3 Zellen</div>
+              </div>
+              <div class="met-card" title="Bestimmtheitsmaß R² für Arbeitsteilung zwischen Rand-Soma und Kern-Keimbahn in klonalen Kolonien">
+                <div class="met-card-top"><span class="met-card-code">DoL (R²)</span><strong class="met-card-val" id="metValDol">0.000</strong></div>
+                <div class="met-card-name">Klonale Soma/Keimbahn Arbeitsteilung</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarDol" style="width: 0%; background: #38bdf8;"></div></div>
+                <div class="met-card-sub" id="metSubDol">Schwelle ≥ 0.35 · Positionales R²</div>
+              </div>
+              <div class="met-card" title="Anteil stabiler Endosymbionten und chimärer Zellverbände">
+                <div class="met-card-top"><span class="met-card-code">SEI</span><strong class="met-card-val" id="metValSei">0.000</strong></div>
+                <div class="met-card-name">Symbiose &amp; Endosymbiose Index</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarSei" style="width: 0%; background: #a855f7;"></div></div>
+                <div class="met-card-sub" id="metSubSei">Schwelle ≥ 0.12 · Endosymbionten &amp; Chimären</div>
+              </div>
+              <div class="met-card" title="Anteil sozialer Verhaltens-Nachahmung (nicht-lamarcksche Kulturübertragung)">
+                <div class="met-card-top"><span class="met-card-code">CIR</span><strong class="met-card-val" id="metValCir">0.000</strong></div>
+                <div class="met-card-name">Cultural Inheritance Ratio (dW-Pull)</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarCir" style="width: 0%; background: #f59e0b;"></div></div>
+                <div class="met-card-sub" id="metSubCir">Schwelle ≥ 0.05 · 12-Probe Kosinus-Delta</div>
+              </div>
+              <div class="met-card" title="Tempo des evolutionären Wettrüstens zwischen Flora-Toxinen, Pathogenen und Blobs">
+                <div class="met-card-top"><span class="met-card-code">V_RQ</span><strong class="met-card-val" id="metValVrq">0.000</strong></div>
+                <div class="met-card-name">Red Queen Co-Evolutions-Tempo</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarVrq" style="width: 0%; background: #f43f5e;"></div></div>
+                <div class="met-card-sub" id="metSubVrq">Schwelle ≥ 0.15 · 4D Toxin &amp; 6D MHC Shift</div>
+              </div>
+              <div class="met-card" title="Ökologischer Einfluss aktiver Nischenkonstruktion (Nester, Pheromone, Depots)">
+                <div class="met-card-top"><span class="met-card-code">NCI</span><strong class="met-card-val" id="metValNci">0.000</strong></div>
+                <div class="met-card-name">Niche Construction Impact Index</div>
+                <div class="met-bar-track"><div class="met-bar-fill" id="metBarNci" style="width: 0%; background: #14b8a6;"></div></div>
+                <div class="met-card-sub" id="metSubNci">Schwelle ≥ 0.15 · Nester/Pheromone vs. Kontrolle</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Paläontologische Meilenstein-Chronik</h2>
+                <p class="cockpit-card-subtitle">Unveränderliches Logbuch aller erstmalig überschrittenen evolutionären Übergangsschwellen.</p>
+              </div>
+              <span class="badge-dim" id="chronicleCountBadge">0 Meilensteine</span>
+            </div>
+            <div class="chronicle-list" id="paleoChronicleContainer">
+              <div class="empty-state-box">Noch keine paläontologischen MET-Meilensteine ausgelöst — evolviere weiter über Dekaden!</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- PANEL 5: COGNITIVE, MORPHOLOGICAL & RED QUEEN GROWTH                   -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-growth" role="tabpanel" aria-labelledby="tab-btn-growth" hidden="until-found">
+        <div class="panel-stack">
+          <div class="cockpit-grid-2">
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Kognitive Komplexitäts-Hüllkurve (P5)</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectCognitiveMode" class="control-inline-label">Ansicht:</label>
+                  <select class="select-input select-auto" id="selectCognitiveMode">
+                    <option value="neurons_rec" selected>Aktive Neuronen (Ø/Max H_act) &amp; Rekurrenz (R_act)</option>
+                    <option value="synapses_mod">Aktive Synapsen, Modularität Q (×100) &amp; Baldwin L2</option>
+                    <option value="drift_diversity">Weight-Drift ab T1, Gehirn-Diversität &amp; Sättigung %</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="cognitiveGrowthCanvas" aria-label="Zeitverlauf der kognitiven Komplexität H_act, Synapsen und Modularität Q"></canvas>
+              </div>
+              <div class="chart-legend-row" id="cognitiveGrowthLegend"></div>
+            </div>
+
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Kolonie-Komplexität, Arbeitsteilung &amp; Red Queen (P4/P7)</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectRedQueenMode" class="control-inline-label">Ansicht:</label>
+                  <select class="select-input select-auto" id="selectRedQueenMode">
+                    <option value="red_queen" selected>Red Queen Tempo (V_RQ Flora / Pathogen) &amp; Infektionsrate</option>
+                    <option value="colony_dol">Multizelluläre Kolonien, Max Größe, MTI &amp; DoL R²</option>
+                    <option value="culture_niche">Kultur-Ratio (CIR), Symbiose (SEI) &amp; Nischenbau (NCI)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="redQueenGrowthCanvas" aria-label="Zeitverlauf von Red Queen Geschwindigkeit, Koloniegröße und DoL"></canvas>
+              </div>
+              <div class="chart-legend-row" id="redQueenGrowthLegend"></div>
+            </div>
+          </div>
+
+          <div class="cockpit-grid-asym">
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Morphologie, Körperpläne, Enzyme &amp; Gilden</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectGeneticsMode" class="control-inline-label">Metrik:</label>
+                  <select class="select-input select-auto" id="selectGeneticsMode">
+                    <option value="all_means" selected>Kern-Morphologie (Speed, Sicht, Größe, Grundumsatz)</option>
+                    <option value="trophic_guilds">Trophische Gilden (Herbivor / Aasfresser / Saprophyt / Generalist)</option>
+                    <option value="enzymes">Simplex-Enzyme (Flora, Aas, Pilz)</option>
+                    <option value="basal_cost">Basaler Grundumsatz (p10 – Median p50 – Mean – p90)</option>
+                    <option value="speed">Speed-Gen (p10 – Median p50 – Mean – p90)</option>
+                    <option value="size">Größen-Gen (p10 – Median p50 – Mean – p90)</option>
+                    <option value="sense">Sichtweiten-Gen (p10 – Median p50 – Mean – p90)</option>
+                    <option value="drives_plasticity">Intrinsische Drives &amp; Plastizitäts-Gene</option>
+                    <option value="baldwin_l2">Baldwin L2-Divergenz &amp; Generationen</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="geneticsChartCanvas" aria-label="Evolutionäre Entwicklung der Gene, Enzyme und Trophie-Gilden"></canvas>
+              </div>
+              <div class="chart-legend-row" id="geneticsChartLegend"></div>
+            </div>
+
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Live Trait-, Organ- &amp; Enzym-Scatter</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectScatterX" class="control-inline-label">X:</label>
+                  <select class="select-input select-auto" id="selectScatterX">
+                    <option value="speed" selected>Speed</option>
+                    <option value="size">Größe</option>
+                    <option value="sense">Sicht</option>
+                    <option value="armor">Panzerung</option>
+                    <option value="venom">Gift</option>
+                    <option value="t_opt">T_opt (°C)</option>
+                    <option value="enz_flora">Enzym Flora</option>
+                    <option value="enz_carrion">Enzym Aas</option>
+                    <option value="enz_fungus">Enzym Pilz</option>
+                    <option value="insulation">Isolation</option>
+                    <option value="detox_cap">Detox-Kap.</option>
+                    <option value="imm_invest">Immun-Invest</option>
+                    <option value="colony_size">Koloniegröße</option>
+                  </select>
+                  <label for="selectScatterY" class="control-inline-label">Y:</label>
+                  <select class="select-input select-auto" id="selectScatterY">
+                    <option value="speed">Speed</option>
+                    <option value="size" selected>Größe</option>
+                    <option value="sense">Sicht</option>
+                    <option value="armor">Panzerung</option>
+                    <option value="venom">Gift</option>
+                    <option value="t_opt">T_opt (°C)</option>
+                    <option value="enz_flora">Enzym Flora</option>
+                    <option value="enz_carrion">Enzym Aas</option>
+                    <option value="enz_fungus">Enzym Pilz</option>
+                    <option value="insulation">Isolation</option>
+                    <option value="detox_cap">Detox-Kap.</option>
+                    <option value="imm_invest">Immun-Invest</option>
+                    <option value="colony_size">Koloniegröße</option>
+                  </select>
+                  <span class="badge-dim" id="scatterCountBadge">0 Blobs</span>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="geneScatterCanvas" aria-label="Live-Streudiagramm ausgewählter genetischer Traits, Organe und Enzyme"></canvas>
+              </div>
+              <div class="chart-legend-row" id="scatterChartLegend">
+                <span class="legend-item"><span class="legend-swatch" style="background: #10b981;"></span>Niedriger Umsatz (&lt;0.055)</span>
+                <span class="legend-item"><span class="legend-swatch" style="background: #f59e0b;"></span>Mittel (0.055–0.075)</span>
+                <span class="legend-item"><span class="legend-swatch" style="background: #f43f5e;"></span>Hoch (&gt;0.075)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- PANEL 6: 48x16 NAMED CORTEX, CAUSALITY, AUTOPSY & EVENT LOG            -->
+      <!-- ====================================================================== -->
+      <section class="cockpit-tab-panel" id="tab-cortex" role="tabpanel" aria-labelledby="tab-btn-cortex" hidden="until-found">
+        <div class="panel-stack">
+          <div class="cockpit-grid-2">
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">18 Funktionale Sensor→Aktion Jacobi-Pfade</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectPathwayGroup" class="control-inline-label">Gruppe:</label>
+                  <select class="select-input select-auto" id="selectPathwayGroup">
+                    <option value="all" selected>Alle 18 Pfade</option>
+                    <option value="emergent_v5">P1–P7 Neue Pfade (Toxin, Torpor, Immun, Pheromon, Multizell, ABCD)</option>
+                    <option value="navigation">Navigation, Boden &amp; Trophik</option>
+                    <option value="social_niche">Sozial, Konflikt &amp; Nische</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="pathwayChartCanvas" aria-label="Zeitverlauf der 18 funktionalen Sensor-zu-Aktion Jacobi-Pfade"></canvas>
+              </div>
+              <div class="chart-legend-row" id="pathwayChartLegend"></div>
+            </div>
+
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Emergente Interaktionen, Geburten &amp; Mortalität</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectInteractionMode" class="control-inline-label">Kategorie:</label>
+                  <select class="select-input select-auto" id="selectInteractionMode">
+                    <option value="social_conflict" selected>Trophallaxis, Bisse &amp; Anti-Crowding-Schübe</option>
+                    <option value="niche_engineering">Nischen-Bau: Vorräte, Nest-Felsen &amp; Mining</option>
+                    <option value="foraging_mortality">Ernte, Ekel, Geburten (Sex/Klon) &amp; Tode</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="interactionsChartCanvas" aria-label="Tägliche physische Interaktionen, Geburten und Todesursachen"></canvas>
+              </div>
+              <div class="chart-legend-row" id="interactionsChartLegend"></div>
+            </div>
+          </div>
+
+          <div class="cockpit-grid-asym">
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Interaktive 48×16 Jacobi-Kopplungs-Heatmap (On-Demand)</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <label for="selectHeatmapMode" class="control-inline-label">Modus:</label>
+                  <select class="select-input select-auto" id="selectHeatmapMode">
+                    <option value="magnitude" selected>Stärke |∂Aktion/∂Sensor|</option>
+                    <option value="signed">Vorzeichen ∂Aktion/∂Sensor</option>
+                    <option value="delta_day1">Δ Differenz zu Tag 1</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="scrubber-bar">
+                <label for="heatmapDaySlider" class="control-inline-label">Keyframe-Tag:</label>
+                <input type="range" id="heatmapDaySlider" min="0" max="0" step="1" value="0" autocomplete="off" />
+                <strong id="heatmapDayLabel" class="scrubber-day-val">Live</strong>
+              </div>
+
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="couplingHeatmapCanvas" aria-label="Interaktive 48×16 Jacobi-Kopplungs-Heatmap zwischen Sensoren und Aktionen"></canvas>
+              </div>
+
+              <div class="heatmap-tooltip-bar" id="heatmapHoverReadout">
+                <span>Fahre über eine Zelle der 48×16 Matrix für exakte Sensor→Aktion Kopplungsstärke.</span>
+                <span>Grün = Erregend · Rot = Hemmend</span>
+              </div>
+            </div>
+
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title" id="cockpitBrainTitle">Champion / Ausgewählter Blob</h2>
+                </div>
+                <div class="cockpit-controls-inline">
+                  <span class="badge-dim" id="cockpitBrainParamBadge">48 → 48 → 48 → 16</span>
+                  <a class="hud-btn hud-btn-sm hud-btn-accent" id="ckDeepLinkArena" href="/" hidden title="Diesen Blob in der Live-Arena auswählen und fokussieren">
+                    In Arena zeigen ↗
+                  </a>
+                </div>
+              </div>
+
+              <div class="stat-grid">
+                <div class="stat-box"><span>Energie / Mineralien</span><strong id="ckInspEnergyFood">-</strong></div>
+                <div class="stat-box" title="Trophallaxis (T) / Bisse (B) / Nester (N) / Mining (M)"><span>Aktionen (T/B/N/M)</span><strong id="ckInspActions">-</strong></div>
+                <div class="stat-box"><span>Phase / Kolonie / Rolle</span><strong id="ckInspSignal">-</strong></div>
+                <div class="stat-box"><span>Gene (Spd/Sns/Siz)</span><strong id="ckInspGenes">-</strong></div>
+              </div>
+
+              <div class="cockpit-canvas-box">
+                <canvas class="cockpit-canvas" id="cockpitNnCanvas" aria-label="Neuronales Netzwerk des ausgewählten Blobs oder Champions (48 Eingänge, 16 Ausgänge)"></canvas>
+              </div>
+
+              <div class="ledger-subhead">Aktivitäts-Profil der 16 Motor- &amp; Modulator-Outputs</div>
+              <div class="motor-bars-grid" id="motorProfileContainer">
+                <div class="empty-state-box">Noch keine Tagesstatistik für Motor-Outputs vorhanden.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cockpit-card">
+            <div class="cockpit-card-header">
+              <div>
+                <h2 class="cockpit-card-title">Erkannte Populations-Kollapse &amp; Autopsie</h2>
+              </div>
+              <span class="badge-dim" id="collapseCountBadge">0 Kollapse</span>
+            </div>
+            <div class="collapse-cards-list" id="collapseCardsContainer">
+              <div class="empty-state-box">Noch kein Kollaps oder Aussterben aufgetreten.</div>
+            </div>
+          </div>
+
+          <div class="cockpit-grid-asym">
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Telemetrie-Logbuch (Aktuelles Zeitfenster)</h2>
+                </div>
+                <span class="badge-dim" id="dailyLogCountBadge">0 Einträge</span>
+              </div>
+              <div class="table-wrapper" role="region" aria-labelledby="dailyLogCaption" tabindex="0">
+                <table class="data-table log-table">
+                  <caption id="dailyLogCaption">Tages-/Rollup-Abschlüsse: Epoche, Population, OEE-Neuheit, Nischen/H, Geburten/Tode, Teilen/Bisse, Boden-Sättigung und Drift</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Tag</th>
+                      <th scope="col">Epoche / Saison</th>
+                      <th scope="col">Pop</th>
+                      <th scope="col">OEE Neuheit</th>
+                      <th scope="col">Nischen / H</th>
+                      <th scope="col">Geb. / Tode</th>
+                      <th scope="col">Teilen / Bisse</th>
+                      <th scope="col">Boden-Sätt.</th>
+                      <th scope="col">Weight-Drift</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dailyLogTableBody">
+                    <tr>
+                      <td colspan="9" class="table-empty-cell">
+                        Noch keine abgeschlossenen Tage — klicke auf +1d oder +10d.
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="cockpit-card">
+              <div class="cockpit-card-header">
+                <div>
+                  <h2 class="cockpit-card-title">Chronologisches Ereignis-Protokoll</h2>
+                </div>
+                <span class="badge-dim" id="eventCountBadge">0 Ereignisse</span>
+              </div>
+              <search class="cockpit-controls-inline" aria-label="Ereignis-Filter">
+                <label for="eventSearchInput" class="visually-hidden">Ereignisse durchsuchen</label>
+                <input type="text" class="text-input" id="eventSearchInput" placeholder="Suche (z.B. Kollaps, Epoche, HGT, MET)…" autocomplete="off" style="flex: 1;" />
+                <label for="eventCategoryFilter" class="visually-hidden">Ereignis-Kategorie filtern</label>
+                <select class="select-input select-auto" id="eventCategoryFilter">
+                  <option value="all" selected>Alle Kategorien</option>
+                  <option value="collapse">Kollaps &amp; Aussterben</option>
+                  <option value="disturbance">Störungen, Klima &amp; Seuchen</option>
+                  <option value="met">MET, Artbildung &amp; HGT</option>
+                  <option value="system">Netz &amp; System</option>
+                </select>
+              </search>
+              <div class="cockpit-event-log" id="cockpitEventLogContainer">
+                <div class="empty-state-box">Lade Ereignis-Logbuch…</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
 
-  <script src="/static/analyse.js?v=8"></script>
+  <!-- Native Modal Dialog: Checkpoints & Saved Runs -->
+  <dialog class="obs-dialog" id="checkpointsDialog" aria-labelledby="ckptDialogTitle">
+    <div class="obs-dialog-header">
+      <h2 class="obs-dialog-title" id="ckptDialogTitle">Checkpoints &amp; gespeicherte Läufe</h2>
+      <button type="button" class="hud-btn hud-icon-btn" id="btnCloseCkptDialog" aria-label="Checkpoints-Dialog schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="obs-dialog-body">
+      <p class="cockpit-card-subtitle">Speichere den kompletten Simulationszustand (inkl. Boden, Klima, Phylogenie &amp; Gehirne) verlustfrei oder lade einen früheren Lauf direkt ins Observatory.</p>
+
+      <form class="ckpt-save-form" id="ckptSaveForm">
+        <label for="ckptNameInput" class="visually-hidden">Optionaler Checkpoint-Name</label>
+        <input type="text" class="text-input" id="ckptNameInput" placeholder="Name (optional, z.B. jahr_5_eiszeit)" maxlength="64" autocomplete="off" />
+        <button type="submit" class="hud-btn hud-btn-primary" id="btnSaveCheckpoint">Checkpoint speichern</button>
+      </form>
+
+      <div class="cockpit-card-header">
+        <span class="ledger-subhead">Verfügbare Checkpoints &amp; Runs</span>
+        <button type="button" class="hud-btn hud-btn-sm" id="btnRefreshCheckpoints">Aktualisieren</button>
+      </div>
+
+      <div class="ckpt-list" id="ckptListContainer">
+        <div class="empty-state-box">Lade gespeicherte Checkpoints…</div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Glossar & Hilfe -->
+  <dialog class="obs-dialog obs-dialog--wide" id="glossaryDialog" aria-labelledby="glossaryDialogTitle">
+    <div class="obs-dialog-header">
+      <h2 class="obs-dialog-title" id="glossaryDialogTitle">Century Observatory — Glossar &amp; Kurzanleitung</h2>
+      <button type="button" class="hud-btn hud-icon-btn" id="btnCloseGlossaryDialog" aria-label="Glossar schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="obs-dialog-body">
+      <p class="cockpit-card-subtitle">Kurzanleitung: Nutze <strong>+1d</strong> / <strong>+10d</strong> zum schnellen Vorspulen ganzer Tage, wechsle Zeitfenster über <strong>1J–Alle</strong> und springe per <strong>In Arena zeigen ↗</strong> direkt zu einem Blob oder Störungs-Epizentrum in der 2D-Welt.</p>
+
+      <div class="glossary-grid">
+        <div class="glossary-group">
+          <h3>1. Energie &amp; Mineralien (P1)</h3>
+          <dl class="glossary-dl">
+            <div><dt>ΔE &amp; ΔM (Doppel-Erhaltung)</dt><dd>Prüft in float64-Präzision, ob weder Energie noch Mineralmasse aus dem Nichts entsteht oder verloren geht (Idealwert: 0.0000).</dd></div>
+            <div><dt>E_blob &amp; M_std</dt><dd>Kanonische Einheiten für Energie (1 Frucht = 44 E) und geschlossenen Stickstoff-/Mineral-Kreislauf über 7 Pools (Liebig-Engpass).</dd></div>
+          </dl>
+        </div>
+
+        <div class="glossary-group">
+          <h3>2. Klima &amp; Epochen (P2)</h3>
+          <dl class="glossary-dl">
+            <div><dt>4-Zeitskalen-Klima</dt><dd>Kombiniert Tageszyklus, Jahreszeiten, mehrjährige ENSO-Schwankungen, 25-Jahre-Milankovitch-Eiszeiten und plötzliche Vulkan-Winter (τ).</dd></div>
+            <div><dt>TPC &amp; T_opt</dt><dd>Thermische Leistungskurve jedes Blobs: bestimmt, bei welcher lokalen Temperatur er optimal schnell und sparsam arbeitet.</dd></div>
+          </dl>
+        </div>
+
+        <div class="glossary-group">
+          <h3>3. Open-Ended Evolution (P8)</h3>
+          <dl class="glossary-dl">
+            <div><dt>4-Achsen MODES</dt><dd>Misst nachhaltigen Wandel (Change), Neuheit (Novelty), strukturelle Komplexität (Complexity) und ökologische Vielfalt (Ecology).</dd></div>
+            <div><dt>Bedau Klasse 1–3 &amp; 64-Bit Motive</dt><dd>Vergleicht echte evolutionäre Aktivität gegen eine neutrale Zufalls-Simulation (Wright-Fisher Null). Klasse 3 signalisiert unbegrenzte offene Evolution.</dd></div>
+            <div><dt>MRCA &amp; Patristische Distanz</dt><dd>Alter des jüngsten gemeinsamen Vorfahren (Most Recent Common Ancestor) und durchschnittlicher genetischer Stammbaum-Abstand lebender Linien.</dd></div>
+          </dl>
+        </div>
+
+        <div class="glossary-group">
+          <h3>4. Kortex, Pathogene &amp; Übergänge (P4–P7)</h3>
+          <dl class="glossary-dl">
+            <div><dt>48×16 Jacobi-Kortex, H_act &amp; Q</dt><dd>Misst, wie stark jeder der 48 Sensoren die 16 Aktionen steuert. H_act zählt aktive Neuronen; Newman Q misst modulare Gehirn-Unterteilung.</dd></div>
+            <div><dt>MTI &amp; DoL (R²)</dt><dd>Multicellularity Transition Index (Kolonien ≥ 3 Zellen) und Division of Labor R² (Arbeitsteilung zwischen Rand-Soma und Kern-Keimbahn).</dd></div>
+            <div><dt>SEI, CIR, V_RQ &amp; NCI</dt><dd>Symbiose-Index (Endosymbionten), Cultural Inheritance Ratio (soziale Imitation), Red-Queen-Wettrüsten (4D Toxine &amp; 6D S⁵ MHC) und Nischenbau-Einfluss.</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Accessible Live Status Announcer & Toast Stack -->
+  <div id="anLiveStatus" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="obsToastRegion" class="obs-toast-region" role="region" aria-label="Benachrichtigungen"></div>
+
+  <script src="/static/analyse.js?v=21"></script>
 </body>
 </html>

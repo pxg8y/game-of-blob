@@ -1,0 +1,1125 @@
+/* ============================================================================
+ * Blob Life — Century Observatory (/analyse) Dedicated Stylesheet
+ * Loaded immediately after /static/styles.css?v=21
+ * ============================================================================ */
+
+/* Scoped contrast & numeric discipline upgrades for /analyse */
+body.cockpit-body {
+  --text-muted: oklch(0.68 0.015 260);
+  --slider-track-color: rgba(255, 255, 255, 0.24);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep sticky header pinned while scrolling (never hide transport or Arena back-link) */
+.cockpit-header,
+.cockpit-header.is-hidden,
+.cockpit-header.is-hidden:not(:focus-within) {
+  transform: none !important;
+}
+
+@container scroll-state((scrolled: bottom) and (scrollable: top)) {
+  .cockpit-header {
+    transform: none !important;
+  }
+}
+
+/* Compact secondary button variant (inline card CTAs & deep links) */
+.hud-btn-sm {
+  min-block-size: 28px;
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+/* Async busy spinner state preserving button width */
+.hud-btn.is-busy,
+.btn.is-busy {
+  cursor: progress;
+  opacity: 0.85;
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 999px;
+  flex-shrink: 0;
+  animation: obs-spin 0.65s linear infinite;
+}
+
+@keyframes obs-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Year badge & live clock tabular stability */
+.year-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 12px;
+  color: #ddd6fe;
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.30);
+  padding: 2px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  min-inline-size: 64px;
+  text-align: center;
+}
+
+.cockpit-header .tick-pill {
+  min-inline-size: 72px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Live Connection Status Pill */
+.obs-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  min-block-size: 26px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.obs-conn-pill--ok {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.30);
+  color: #6ee7b7;
+}
+
+.obs-conn-pill--warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.34);
+  color: #fde68a;
+  cursor: pointer;
+}
+
+.obs-conn-pill--danger {
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.36);
+  color: #fecdd3;
+  cursor: pointer;
+}
+
+.obs-conn-pill--warn .obs-pill-dot {
+  animation: obs-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes obs-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* Top Persistent Conservation & Century Time-Window Strip */
+.obs-conservation-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--surface-highlight);
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-strip-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.obs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 550;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.obs-pill--ok {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.30);
+  color: #6ee7b7;
+}
+
+.obs-pill--warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.30);
+  color: #fcd34d;
+}
+
+.obs-pill--danger {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.32);
+  color: #fda4af;
+}
+
+.obs-pill--sky {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.30);
+  color: #7dd3fc;
+}
+
+.obs-pill--cool {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.36);
+  color: #e2e8f0;
+}
+
+.obs-pill--violet {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.32);
+  color: #d8b4fe;
+}
+
+.obs-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* Global Century Time-Window Segmented Control */
+.zoom-window-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.zoom-win-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 5px 10px;
+  min-block-size: 30px;
+  min-inline-size: 36px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+              color 150ms ease,
+              transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (hover: hover) {
+  .zoom-win-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.07);
+  }
+}
+
+.zoom-win-btn:active {
+  transform: scale(0.97);
+}
+
+.zoom-win-btn:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.zoom-win-btn[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.38);
+}
+
+/* Rollup Resolution Notice Banner */
+.obs-resolution-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  color: #bae6fd;
+  font-size: 12px;
+}
+
+/* Single-Row Scrollable 6-Tab Bar with Scroll-Edge Fade Affordance */
+@property --tab-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --tab-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.cockpit-tabs-shell {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
+}
+
+.cockpit-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 28px;
+  scrollbar-width: none;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  --tab-fade-size: 28px;
+  --tab-fade-start: 0px;
+  --tab-fade-end: 0px;
+}
+
+@supports (animation-timeline: scroll(self inline)) {
+  .cockpit-tabs {
+    mask:
+      linear-gradient(black, black) no-clip subtract,
+      linear-gradient(to right, black, transparent) 0 0 / var(--tab-fade-start) 100% no-repeat no-clip,
+      linear-gradient(to right, transparent, black) 100% 0 / var(--tab-fade-end) 100% no-repeat no-clip;
+    animation: obs-tab-fade-start linear both, obs-tab-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--tab-fade-size), calc(100% - var(--tab-fade-size)) 100%;
+  }
+
+  @keyframes obs-tab-fade-start {
+    to { --tab-fade-start: var(--tab-fade-size); }
+  }
+
+  @keyframes obs-tab-fade-end {
+    from { --tab-fade-end: var(--tab-fade-size); }
+  }
+}
+
+/* IntersectionObserver fallback edge indicators when scroll-driven animations unsupported */
+@supports not (animation-timeline: scroll(self inline)) {
+  .cockpit-tabs-shell::before,
+  .cockpit-tabs-shell::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    width: 24px;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 160ms ease;
+    border-radius: 9px;
+  }
+
+  .cockpit-tabs-shell::before {
+    left: 1px;
+    background: linear-gradient(to right, var(--bg-surface) 25%, transparent);
+  }
+
+  .cockpit-tabs-shell::after {
+    right: 1px;
+    background: linear-gradient(to left, var(--bg-surface) 25%, transparent);
+  }
+
+  .cockpit-tabs-shell.more-start::before {
+    opacity: 1;
+  }
+
+  .cockpit-tabs-shell.more-end::after {
+    opacity: 1;
+  }
+}
+
+.cockpit-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.cockpit-tab-btn {
+  flex: none;
+  scroll-snap-align: start;
+  position: relative;
+}
+
+/* Single-Cell Grid Wrapper for hidden="until-found" Tab Panels (Zero Gap, Working Find-in-Page) */
+.cockpit-panels-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cockpit-tab-panel {
+  grid-area: 1 / 1;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  min-width: 0;
+}
+
+@supports (content-visibility: hidden) {
+  .cockpit-tab-panel[hidden="until-found"] {
+    display: block !important;
+    content-visibility: hidden;
+    block-size: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+}
+
+.panel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* Fixed CSS heights for /analyse canvases (eliminates HiDPI feedback doubling & CLS) */
+.cockpit-canvas-box {
+  position: relative;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.cockpit-canvas {
+  display: block;
+  width: 100%;
+  height: 300px;
+  border-radius: 4px;
+}
+
+#thermoChartCanvas {
+  height: 310px;
+}
+
+#climateTimelineCanvas,
+#oeeTimelineCanvas {
+  height: 330px;
+}
+
+#phylogenyCanvas {
+  height: 350px;
+}
+
+#cognitiveGrowthCanvas,
+#redQueenGrowthCanvas,
+#pathwayChartCanvas,
+#interactionsChartCanvas {
+  height: 280px;
+}
+
+#geneticsChartCanvas,
+#geneScatterCanvas {
+  height: 310px;
+}
+
+#couplingHeatmapCanvas {
+  height: 680px;
+}
+
+#cockpitNnCanvas {
+  height: 380px;
+}
+
+/* MET 6-Card Scorecard Grid */
+.met-scorecard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+
+.met-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+@media (hover: hover) {
+  .met-card:hover {
+    border-color: var(--border-strong);
+    background: rgba(30, 41, 59, 0.45);
+  }
+}
+
+.met-card-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.met-card-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.met-card-val {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--accent-sky);
+  font-variant-numeric: tabular-nums;
+}
+
+.met-card-name {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.met-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+  position: relative;
+}
+
+.met-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.met-card-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Paleontological Milestone Chronicle */
+.chronicle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 340px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #475569 var(--bg-input);
+}
+
+.chronicle-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-violet);
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+}
+
+.chronicle-item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.chronicle-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.chronicle-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Dual Ledger Subheads */
+.ledger-subhead {
+  font-size: 12px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+/* Compact Stat Grid for Phylogeny & Climate KPIs */
+.obs-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 8px;
+}
+
+.obs-kpi-tile {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-kpi-tile span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.obs-kpi-tile strong {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Rich Empty & Loading Skeleton States */
+.empty-state-rich {
+  background: var(--bg-input);
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  padding: 18px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+
+.empty-state-rich svg {
+  color: var(--text-muted);
+}
+
+.empty-state-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.obs-skeleton {
+  display: inline-block;
+  min-inline-size: 64px;
+  min-block-size: 16px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 25%, rgba(255, 255, 255, 0.11) 50%, rgba(255, 255, 255, 0.04) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.35s infinite linear;
+  color: transparent !important;
+  user-select: none;
+}
+
+/* Cards, Deep-Link Row & Event Log */
+.collapse-card--neutral {
+  border-color: var(--border-subtle);
+}
+
+.collapse-card-top {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.collapse-card-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.collapse-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.event-log-row {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.event-log-row.sev-danger {
+  border-left: 3px solid var(--accent-danger);
+}
+
+.event-log-row.sev-warn {
+  border-left: 3px solid var(--accent-amber);
+}
+
+.event-log-row.sev-ok {
+  border-left: 3px solid var(--accent-primary);
+}
+
+.event-log-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.event-log-msg {
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Scrubber tabular & slider track contrast */
+.scrubber-day-val {
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 80px;
+  text-align: right;
+}
+
+/* Stacked Mobile Table Labels driven directly by data-label (matches <th> headers) */
+@container (width < 620px) {
+  .data-table.log-table td[data-label]::before {
+    content: attr(data-label) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .data-table.log-table td.table-empty-cell::before {
+    content: none;
+  }
+}
+
+/* Viewport-Aware Popovers with Safe Firefox Fallback */
+@supports (position-area: block-end) {
+  #anBtnSpeedMenu {
+    anchor-name: --an-speed-btn;
+  }
+
+  #anBtnExportMenu {
+    anchor-name: --an-export-btn;
+  }
+
+  #anSpeedPopover {
+    position-anchor: --an-speed-btn;
+  }
+
+  #anExportPopover {
+    position-anchor: --an-export-btn;
+  }
+
+  #anSpeedPopover,
+  #anExportPopover {
+    inset: auto;
+    margin: 6px 0 0 0;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  #anSpeedPopover,
+  #anExportPopover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+.speed-btn[aria-pressed="true"] {
+  background: var(--accent-sky);
+  color: #05202e;
+}
+
+/* Native <dialog> Modals (Checkpoints & Glossar) */
+dialog.obs-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(86dvh, 760px);
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--surface-highlight), 0 24px 64px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+dialog.obs-dialog--wide {
+  width: min(760px, calc(100vw - 24px));
+}
+
+dialog.obs-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.obs-dialog::backdrop {
+  background: rgba(5, 8, 14, 0.72);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+.obs-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.obs-dialog-title {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.obs-dialog-body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: #475569 var(--bg-input);
+}
+
+.ckpt-save-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ckpt-save-form .text-input {
+  flex: 1 1 200px;
+}
+
+.ckpt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ckpt-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.ckpt-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.ckpt-item-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ckpt-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ckpt-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Glossary Sections */
+.glossary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+}
+
+.glossary-group {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.glossary-group h3 {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--accent-sky);
+  letter-spacing: -0.015em;
+}
+
+.glossary-dl {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.glossary-dl dt {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.glossary-dl dd {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-top: 1px;
+  text-wrap: pretty;
+}
+
+/* Accessible Toast Notifications (popover="manual") */
+.obs-toast-region {
+  position: fixed;
+  inset: auto 14px 14px auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(380px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.obs-toast-region[popover]:not(:popover-open) {
+  display: none;
+}
+
+.obs-toast {
+  position: static;
+  inset: auto;
+  margin: 0;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--surface-highlight), var(--shadow-float);
+  font-size: 12.5px;
+  line-height: 1.4;
+  max-width: 100%;
+  transition: opacity 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+
+.obs-toast--ok {
+  border-left: 3px solid var(--accent-primary);
+}
+
+.obs-toast--warn {
+  border-left: 3px solid var(--accent-amber);
+}
+
+.obs-toast--danger {
+  border-left: 3px solid var(--accent-danger);
+}
+
+.obs-toast--info {
+  border-left: 3px solid var(--accent-sky);
+}
+
+.obs-toast-close {
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+@media (hover: hover) {
+  .obs-toast-close:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+  }
+}
+
+.obs-toast-close:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* Mobile & Touch Responsiveness */
+@media (max-width: 768px) {
+  .cockpit-header .hud-btn-label {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    white-space: nowrap;
+    display: inline;
+  }
+
+  .cockpit-header {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .transport-controls {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .obs-conservation-strip {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  #couplingHeatmapCanvas {
+    height: 560px;
+  }
+
+  #phylogenyCanvas {
+    height: 310px;
+  }
+
+  #cockpitNnCanvas {
+    height: 320px;
+  }
+}
+
+@media (pointer: coarse) {
+  .obs-conn-pill,
+  .cockpit-tab-btn,
+  .speed-btn,
+  .hud-btn,
+  .zoom-win-btn,
+  .menu-item-btn,
+  .diag-summary,
+  .select-input,
+  .text-input,
+  .obs-toast-close,
+  .hud-btn-sm,
+  input[type="range"] {
+    min-block-size: 44px;
+  }
+
+  .obs-conn-pill,
+  .speed-btn,
+  .hud-btn,
+  .zoom-win-btn,
+  .obs-toast-close {
+    min-inline-size: 44px;
+  }
+
+  input[type="range"] {
+    block-size: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  .obs-pill,
+  .obs-conn-pill,
+  .zoom-win-btn,
+  dialog.obs-dialog,
+  .obs-toast {
+    border: 1px solid CanvasText;
+  }
+
+  .zoom-win-btn[aria-pressed="true"],
+  .speed-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+}

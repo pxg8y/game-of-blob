@@ -2,8 +2,16 @@
 
 import numpy as np
 import pytest
+
 from blob_sim.config import NetworkConfig, WorldConfig
-from blob_sim.neural import BlobBrain, BatchedBrainPool, INPUT_DIM, OUTPUT_DIM, INPUT_LABELS, OUTPUT_LABELS
+from blob_sim.neural import (
+    INPUT_DIM,
+    INPUT_LABELS,
+    OUTPUT_DIM,
+    OUTPUT_LABELS,
+    BatchedBrainPool,
+    BlobBrain,
+)
 from blob_sim.world import SimulationWorld
 
 
@@ -69,7 +77,7 @@ def test_recurrent_memory_impulse_retention():
     brain_null.forward(zero_obs, explore_noise=0.0)
 
     # Ticks 1 to 10: Both receive strictly zero inputs
-    for tick in range(1, 11):
+    for _tick in range(1, 11):
         out_stim = brain_stim.forward(zero_obs, explore_noise=0.0)
         out_null = brain_null.forward(zero_obs, explore_noise=0.0)
 
@@ -82,11 +90,13 @@ def test_recurrent_memory_impulse_retention():
 
 
 def test_simulation_world_swap_remove_and_telemetry_coupling_matrix():
-    """Test SimulationWorld with recurrent_dim=16 under blob deaths (swap-remove) and check telemetry coupling matrix."""
-    world_cfg = WorldConfig.from_preset("classic", initial_blobs=30)
-    world = SimulationWorld(world_cfg=world_cfg)
-    world.net_cfg = NetworkConfig(depth=2, width=32, recurrent_dim=16)
-    world.reset_world()
+    """Test SimulationWorld with recurrent_dim=16 under blob deaths (swap-remove) and check 21x9 coupling matrix."""
+    world_cfg = WorldConfig(initial_blobs=30)
+    world = SimulationWorld(
+        world_cfg=world_cfg,
+        net_cfg=NetworkConfig(depth=2, width=32, recurrent_dim=16),
+        seed=17,
+    )
 
     assert world.net_cfg.get_recurrent_dim() == 16
     assert len(world.blobs) == 30
@@ -95,20 +105,88 @@ def test_simulation_world_swap_remove_and_telemetry_coupling_matrix():
         assert b.brain.hidden_state is not None
         assert b.brain.hidden_state.shape == (16,)
 
-    # Run world for 25 steps to initialize traces and actions
     world.advance_ticks(25)
 
-    # Manually trigger death for 5 blobs to trigger swap-remove in blob list and BatchedBrainPool
     living = [b for b in world.blobs if b.alive]
     for b in living[:5]:
         world._kill_blob(b, "Test-Sterben")
 
-    # Advance more ticks after compaction
     world.advance_ticks(10)
 
-    # Verify that telemetry logger neural weight stats still generate a 26x6 coupling matrix
     living_after = [b for b in world.blobs if b.alive]
     stats = world.telemetry._compute_neural_weight_stats(living_after)
     coupling_matrix = np.asarray(stats["coupling_matrix"])
     assert coupling_matrix.shape == (len(INPUT_LABELS), len(OUTPUT_LABELS))
-    assert coupling_matrix.shape == (26, 6)
+    assert coupling_matrix.shape == (INPUT_DIM, OUTPUT_DIM)
+
+
+def test_recurrent_unbiased_node_perturbation_and_parity():
+    """
+    1. Under explore_noise=0.10, zero-mean/zero-advantage rewards must not cause directional
+       Hebbian runaway drift on recurrent output weights or biases.
+    2. BlobBrain and BatchedBrainPool (NumPy and Numba paths) keep < 1e-4 parity with
+       recurrent_dim=16 and explore_noise=0.10.
+    """
+    cfg = NetworkConfig(
+        depth=2,
+        width=24,
+        recurrent_dim=16,
+        baldwin_plasticity=False,
+        activation="tanh",
+    )
+
+    # Part 1: Zero-mean / zero-advantage rewards under explore_noise=0.10
+    n_brains = 32
+    rng_obs = np.random.default_rng(2025)
+    brains = [BlobBrain(cfg, rng=np.random.default_rng(500 + i)) for i in range(n_brains)]
+    for br in brains:
+        br.biases[-1][OUTPUT_DIM:] = np.float32(0.55)
+    w_rec_init = np.stack([br.weights[-1][:, OUTPUT_DIM:].copy() for br in brains], axis=0)
+    b_rec_init = np.stack([br.biases[-1][OUTPUT_DIM:].copy() for br in brains], axis=0)
+
+    pool = BatchedBrainPool()
+    pool_rng = np.random.default_rng(31415)
+    reward_rng = np.random.default_rng(27182)
+    for step in range(200):
+        obs_batch = rng_obs.standard_normal((n_brains, INPUT_DIM), dtype=np.float32) * np.float32(0.5)
+        pool.forward_and_trace(brains, obs_batch, explore_noise=0.10, rng=pool_rng, update_traces=True)
+        # Zero-mean random rewards uncorrelated with recurrent perturbations (and zero-adv alternating)
+        if step % 2 == 0:
+            r_vec = reward_rng.uniform(-0.25, 0.25, size=n_brains).astype(np.float32)
+            r_vec -= r_vec.mean()
+        else:
+            r_vec = np.zeros(n_brains, dtype=np.float32)
+        pool.apply_online_learning_batch(brains, r_vec, learning_rate=0.25)
+    pool.flush_weights()
+
+    w_rec_after = np.stack([br.weights[-1][:, OUTPUT_DIM:] for br in brains], axis=0)
+    b_rec_after = np.stack([br.biases[-1][OUTPUT_DIM:] for br in brains], axis=0)
+    mean_dw_rec = float(np.mean(w_rec_after - w_rec_init))
+    mean_db_rec = float(np.mean(b_rec_after - b_rec_init))
+    assert abs(mean_dw_rec) < 5e-3, f"Directional recurrent weight drift detected: {mean_dw_rec}"
+    assert abs(mean_db_rec) < 5e-3, f"Directional recurrent bias drift detected: {mean_db_rec}"
+    assert float(np.max(np.abs(b_rec_after))) < 1.2, "Recurrent output bias drifted toward saturation"
+    pool.close()
+
+    # Part 2: Strict < 1e-4 forward + recurrent state parity at explore_noise=0.10 (NumPy & Numba)
+    for n_pop in (40, 100):
+        rng_master = np.random.default_rng(54321 + n_pop)
+        singles = [BlobBrain(cfg, rng=np.random.default_rng(2000 + i)) for i in range(n_pop)]
+        pooled = [
+            BlobBrain(cfg, weights=b.weights, biases=b.biases, rng=np.random.default_rng(2000 + i))
+            for i, b in enumerate(singles)
+        ]
+        p_pool = BatchedBrainPool()
+        for tick in range(12):
+            obs_b = rng_master.standard_normal((n_pop, INPUT_DIM), dtype=np.float32)
+            seed_tick = 8888 + tick * 77 + n_pop
+            rng_s = np.random.default_rng(seed_tick)
+            rng_p = np.random.default_rng(seed_tick)
+            for b in singles:
+                b.rng = rng_s
+            out_p = p_pool.forward_and_trace(pooled, obs_b, explore_noise=0.10, rng=rng_p)
+            for i in range(n_pop):
+                out_s = singles[i].forward(obs_b[i], explore_noise=0.10)
+                assert np.max(np.abs(out_s - out_p[i])) < 1e-4
+                assert np.max(np.abs(singles[i].hidden_state - pooled[i].hidden_state)) < 1e-4
+        p_pool.close()

@@ -5,8 +5,10 @@ __pycache__/
 venv/
 env/
 .pytest_cache/
+.ruff_cache/
 .DS_Store
 *.log
 logs/
 .agents/
-
+runs/
+checkpoints/

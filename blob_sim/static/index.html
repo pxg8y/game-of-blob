@@ -3,314 +3,1232 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Blob Life — Neuroevolution &amp; Ökonomie Simulator</title>
-  <meta name="description" content="2D Artificial Life &amp; Ökonomie-Simulation mit konfigurierbaren neuronalen Netzen, mehrhäusigen Siedlungen, freiem Handel und Lamarckscher Neuroevolution." />
+  <meta name="color-scheme" content="dark" />
+  <title>Blob Life — Open-Ended Biosphere &amp; Artificial Life</title>
+  <meta name="description" content="Offene 2D Artificial-Life-Biosphäre (v5) mit dualer Energie- &amp; Mineral-Erhaltung, 4-Zeitskalen-Klimaepochen, Flora- &amp; Pathogen-Koevolution, 48×16 Neuro-Kortex, ABCD-Plastizität und Multizellularität." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310b981'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='18' fill='%23051e14'%3EB%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=21" />
 </head>
-<body>
-  <!-- Top Command Header -->
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark">B</div>
-      <h1>Blob Life <span class="brand-sub">Neuroevolution &amp; Ökonomie</span></h1>
-    </div>
+<body class="arena-body legend-open minimap-open">
+  <a href="#canvasViewport" class="skip-link visually-hidden">Direkt zur 2D Simulations-Arena springen</a>
 
-    <div class="day-cycle-bar">
-      <div class="day-badge" id="dayBadge">Tag 1</div>
-      <div class="season-badge" id="seasonBadge" title="16-Tage Jahreszeiten-Zyklus (je 4 Tage)">🌸 Frühling</div>
-      <div class="time-progress-wrap">
-        <div class="time-phase-label">
-          <span id="phaseLabel">☀️ Tag (Nahrungssuche &amp; Handel)</span>
-          <span id="tickLabel">0 / 360</span>
+  <!-- Top-Level Floating HUD Header Landmark (outside <main> for valid WCAG landmark hierarchy) -->
+  <header class="arena-hud-header" id="arenaHudHeader">
+    <div class="arena-hud-row">
+      <!-- Top-Left Floating HUD Island -->
+      <div class="hud-island hud-top-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">B</div>
+          <h1 class="brand-title">Blob Life</h1>
         </div>
-        <div class="time-progress-track">
-          <div class="time-progress-fill" id="timeProgressFill"></div>
+
+        <span class="ws-status-pill ws-status--connecting" id="wsStatusPill" title="Verbindung zum Simulations-Server">
+          <span class="ws-status-dot" id="wsStatusDot" aria-hidden="true"></span>
+          <span class="visually-hidden" id="wsStatusText">Verbinde…</span>
+        </span>
+
+        <span class="hud-divider" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="hud-btn"
+          id="btnToggleParams"
+          aria-expanded="false"
+          aria-controls="paramsDrawer"
+          aria-label="Parameter-Labor ein- oder ausblenden (P)"
+          title="Parameter-Labor (P)"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
+            <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
+            <line x1="2" y1="14" x2="6" y2="14" /><line x1="10" y1="8" x2="14" y2="8" />
+            <line x1="18" y1="16" x2="22" y2="16" />
+          </svg>
+          <span class="hud-btn-label">Labor</span>
+          <kbd class="kbd-hint">P</kbd>
+        </button>
+
+        <span class="hud-divider" aria-hidden="true"></span>
+
+        <div class="day-cluster" id="dayCycleCluster" title="Tages- &amp; Jahreszeiten-Zyklus">
+          <span class="day-badge" id="dayBadge">Tag 1</span>
+          <span class="season-badge" id="seasonBadge" title="Jahreszeit &amp; solarer Wachstumsfaktor">Frühling</span>
+          <div class="solar-meter" aria-hidden="true">
+            <div class="solar-meter-fill" id="timeProgressFill"></div>
+          </div>
+          <span class="visually-hidden" id="phaseLabel">Tag</span>
+          <span class="tick-pill" id="tickLabel">0 / 600</span>
+        </div>
+
+        <span class="hud-divider hud-hide-sm" aria-hidden="true"></span>
+
+        <div class="hud-kpi-strip">
+          <div class="hud-kpi" title="Lebende Blobs und höchste Generation"><span>Pop</span><strong id="kpiPopulation">0</strong></div>
+          <div class="hud-kpi" title="Verfügbare Nahrung (Früchte, Keimlinge, Aas, Pilze, Depots)"><span>Frucht</span><strong id="kpiFood">0</strong></div>
+          <div class="hud-kpi hud-hide-sm" title="Mittlere Boden-Nährstoffsättigung"><span>Boden</span><strong id="kpiSoilFert">0%</strong></div>
+          <div class="hud-kpi hud-hide-lg" title="Samen in der unterirdischen Samenbank"><span>Samen</span><strong id="kpiSeeds">0</strong></div>
         </div>
       </div>
+
+      <!-- Top-Right Floating HUD Island -->
+      <nav class="hud-island hud-top-right" aria-label="Simulationssteuerung und Ansichten">
+        <div class="transport-cluster">
+          <button type="button" class="hud-btn hud-btn-primary" id="btnPlayPause" aria-pressed="true" aria-label="Simulation pausieren (Leertaste)" title="Pause / Start (Leertaste)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" />
+            </svg>
+            <span class="hud-btn-label" id="playPauseLabel">Pause</span>
+          </button>
+          <button type="button" class="hud-btn hud-mono hud-hide-mobile" id="btnStepTick" aria-label="Einen Tick vorwärts" title="Einen Tick vorwärts (+1 Tick)">+1T</button>
+          <button type="button" class="hud-btn hud-mono" id="btnStepDay" aria-label="Einen Tag vorwärts" title="Einen Tag vorwärts (+1 Tag)">+1d</button>
+
+          <button
+            type="button"
+            class="hud-btn hud-mono"
+            id="btnSpeedMenu"
+            popovertarget="speedPopover"
+            aria-expanded="false"
+            aria-label="Simulationsgeschwindigkeit wählen"
+            title="Simulationsgeschwindigkeit wählen"
+          >
+            <span id="currentSpeedLabel">1×</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+        </div>
+
+        <span class="hud-divider hud-hide-mobile" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="hud-btn"
+          id="btnToggleInspector"
+          aria-expanded="false"
+          aria-controls="inspectorDrawer"
+          aria-label="Blob-Inspektor und Chronik umschalten (I)"
+          title="Blob-Inspektor &amp; Chronik (I)"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+            <circle cx="12" cy="12" r="8" stroke-dasharray="3 3" />
+          </svg>
+          <span class="hud-btn-label" id="hudSelectedBadge">Inspektor</span>
+          <kbd class="kbd-hint">I</kbd>
+        </button>
+
+        <a class="hud-btn hud-btn-accent" id="linkAnalyse" href="/analyse" aria-label="Zum Forschungs- und Analyse-Cockpit" title="Zum Forschungs- und Analyse-Cockpit (/analyse)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="20" x2="18" y2="10" /><line x1="12" y1="20" x2="12" y2="4" /><line x1="6" y1="20" x2="6" y2="14" />
+          </svg>
+          <span class="hud-btn-label">Analyse</span>
+        </a>
+
+        <button
+          type="button"
+          class="hud-btn hud-icon-btn hud-hide-mobile"
+          id="btnOpenHelp"
+          aria-label="Welt-Legende, Glossar und Tastenkürzel (?)"
+          title="Legende, Glossar &amp; Tastenkürzel (?)"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="hud-btn hud-icon-btn hud-hide-mobile"
+          id="btnZenMode"
+          aria-pressed="false"
+          aria-label="Zen-Modus: HUD ausblenden (Z)"
+          title="Zen-Modus: HUD ausblenden (Z)"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" />
+            <line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="hud-btn hud-icon-btn"
+          id="btnWorldMenu"
+          popovertarget="worldActionsPopover"
+          aria-label="Welt-Aktionen: Checkpoints, Presets, Export, Reset"
+          aria-expanded="false"
+          title="Welt-Aktionen (Checkpoints, Presets, Export, Reset)"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="12" cy="5" r="1.75" /><circle cx="12" cy="12" r="1.75" /><circle cx="12" cy="19" r="1.75" />
+          </svg>
+        </button>
+      </nav>
     </div>
 
-    <div class="transport-controls">
-      <a class="btn btn-cockpit-nav" href="/analyse" title="Telemetrie-, Zyklus-, Genetik- &amp; Weight-Analyse-Cockpit öffnen">📊 Analyse-Cockpit</a>
-      <button class="btn btn-primary" id="btnPlayPause" title="Simulation pausieren / fortsetzen">⏸ Pause</button>
-      <button class="btn" id="btnStepTick" title="Einen einzelnen Simulations-Tick vorrücken">+1 Tick</button>
-      <button class="btn" id="btnStepDay" title="Bis zum nächsten Tagesanbruch berechnen">+1 Tag</button>
-
-      <div class="speed-group" role="group" aria-label="Simulationsgeschwindigkeit">
-        <button class="speed-btn active" data-speed="1">1x</button>
-        <button class="speed-btn" data-speed="2">2x</button>
-        <button class="speed-btn" data-speed="5">5x</button>
-        <button class="speed-btn" data-speed="15">15x</button>
-        <button class="speed-btn" data-speed="45">45x</button>
-        <button class="speed-btn" data-speed="150">150x</button>
-        <button class="speed-btn" data-speed="500">500x</button>
+    <!-- Planetary Epoch & Dual-Conservation HUD Banner (no duplicated season text) -->
+    <div class="epoch-hud-banner" id="epochHudBanner">
+      <div class="epoch-item" title="Orbitales Biosphären-Jahr (1-basiert)">
+        <span class="epoch-label">Jahr</span>
+        <span class="epoch-val" id="hudEpochYear">1.0</span>
       </div>
-
-      <button class="btn" id="btnExportJson" title="Population &amp; beste Gehirne als JSON speichern">💾 Speichern</button>
-      <button class="btn" id="btnImportJson" title="Gespeicherte Population aus JSON laden">📂 Laden</button>
-      <input type="file" id="fileImportInput" accept=".json" style="display: none;" />
-      <button class="btn" id="btnResetWorld" title="Welt komplett neu starten">🔄 Reset</button>
+      <span class="epoch-divider" aria-hidden="true"></span>
+      <span class="epoch-pill epoch-pill--temperate" id="hudEpochPill" title="Aktuelle planetare Klima-Epoche (Milankovitch-Zyklen, ENSO &amp; Vulkanismus)">
+        <span id="hudEpochIcon" aria-hidden="true">◉</span>
+        <span id="hudEpochName">Gemäßigt</span>
+      </span>
+      <span class="epoch-divider" aria-hidden="true"></span>
+      <div class="epoch-item" title="Globale Oberflächentemperatur">
+        <span class="epoch-label">T</span>
+        <span class="epoch-val" id="hudGlobalTemp">20.0 °C</span>
+      </div>
+      <div class="epoch-item" title="Flächenanteil Eis &amp; Schnee">
+        <span class="epoch-label">Eis</span>
+        <span class="epoch-val" id="hudIcePct">0.0%</span>
+      </div>
+      <span class="epoch-divider" aria-hidden="true"></span>
+      <span class="conservation-chip" id="hudDriftE" title="1. Hauptsatz Energie-Erhaltungsdrift (ΔE — Ziel: nahe 0)">
+        <span id="hudDriftEIcon" aria-hidden="true">✓</span>
+        <span>ΔE <strong id="hudDriftEVal">0.00</strong></span>
+      </span>
+      <span class="conservation-chip" id="hudDriftM" title="Geschlossene Mineral-Massenerhaltung (ΔM — Ziel: nahe 0)">
+        <span id="hudDriftMIcon" aria-hidden="true">✓</span>
+        <span>ΔM <strong id="hudDriftMVal">0.00</strong></span>
+      </span>
     </div>
   </header>
 
-  <!-- Main 3-Column Layout -->
-  <main class="workspace">
-    <!-- Left Sidebar: Neural Network Architecture & Training Preferences -->
-    <aside class="sidebar">
-      <!-- 1. Neural Network Architecture Configurator -->
-      <section class="panel-section">
-        <div class="section-header">
-          <span class="section-title">🧠 Neuronales Netz (Tiefe &amp; Breite)</span>
-          <span class="badge-dim" id="netTopologyBadge">26 → 24 → 24 → 6</span>
-        </div>
+  <!-- Full-Bleed 2D World Stage -->
+  <main class="arena-viewport" id="mainWorkspace" tabindex="-1">
+    <div class="canvas-wrapper" id="canvasViewport" tabindex="0" role="region" aria-label="Interaktive 2D-Simulationswelt (Ziehen zum Bewegen, Mausrad oder +/- zum Zoomen, Klick auf Blob zum Inspizieren)">
+      <canvas id="worldCanvas" width="1440" height="900" aria-label="Interaktive 2D-Simulationswelt"></canvas>
 
-        <div class="control-row">
-          <div class="control-label">
-            <span>Netztiefe (Hidden Layers)</span>
-            <span class="control-val" id="valNetDepth">2</span>
-          </div>
-          <input type="range" id="sliderNetDepth" min="1" max="6" step="1" value="2" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Netzbreite (Neuronen / Layer)</span>
-            <span class="control-val" id="valNetWidth">24</span>
-          </div>
-          <input type="range" id="sliderNetWidth" min="4" max="96" step="4" value="24" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Rekurrentes Gedächtnis (Neuronen)</span>
-            <span class="control-val" id="valRecurrentDim">0</span>
-          </div>
-          <input type="range" id="sliderRecurrentDim" min="0" max="64" step="4" value="0" />
-        </div>
-
-        <div class="control-row">
-          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 0.85rem;">
-            <input type="checkbox" id="chkBaldwin" />
-            <span>Baldwin-Plastizität (Angeboren + Plastisch)</span>
-          </label>
-        </div>
-
-        <div class="input-grid-2">
-          <div class="control-row">
-            <div class="control-label"><span>Aktivierung</span></div>
-            <select class="select-input" id="selectActivation">
-              <option value="tanh" selected>Tanh (-1..1)</option>
-              <option value="relu">ReLU</option>
-              <option value="gelu">GELU</option>
-              <option value="silu">SiLU (Swish)</option>
-            </select>
-          </div>
-          <div class="control-row">
-            <div class="control-label"><span>Custom Layer (opt.)</span></div>
-            <input type="text" class="text-input" id="inputCustomLayers" placeholder="z.B. 32, 16" />
+      <!-- Initial Connection Loading Overlay (dismissed on first state frame) -->
+      <div class="arena-loading-overlay" id="arenaLoadingOverlay" aria-live="polite">
+        <div class="arena-loading-card">
+          <div class="loading-spinner" aria-hidden="true"></div>
+          <div>
+            <div class="loading-title">Verbinde mit Blob-Biosphäre…</div>
+            <div class="loading-sub">Lade 2D-Welt, Klimafelder und Population</div>
           </div>
         </div>
+      </div>
+    </div>
 
-        <div class="input-grid-2">
-          <button class="btn btn-primary" id="btnApplyNetMigrate" title="Passt Tiefe &amp; Breite live an und übernimmt gelernte Teilgewichte">⚡ Live anpassen</button>
-          <button class="btn" id="btnApplyNetReset" title="Setzt alle Gehirne mit neuer Architektur komplett neu auf">🎲 Neu initialisieren</button>
+    <!-- Zen Mode Exit Pill -->
+    <button type="button" class="hud-btn hud-zen-exit" id="btnExitZen" hidden aria-label="HUD wieder einblenden (Z oder Esc)" title="HUD wieder einblenden (Z oder Esc)">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="4 14 10 14 10 20" /><polyline points="20 10 14 10 14 4" />
+        <line x1="14" y1="10" x2="21" y2="3" /><line x1="3" y1="21" x2="10" y2="14" />
+      </svg>
+      <span>HUD einblenden</span>
+      <kbd class="kbd-hint">Z</kbd>
+    </button>
+
+    <!-- Speed Popover -->
+    <div id="speedPopover" class="hud-popover" popover="auto">
+      <div class="popover-caption">Simulations-Tempo</div>
+      <div class="speed-group" role="group" aria-label="Simulationsgeschwindigkeit">
+        <button type="button" class="speed-btn active" data-speed="1" aria-pressed="true">1×</button>
+        <button type="button" class="speed-btn" data-speed="2" aria-pressed="false">2×</button>
+        <button type="button" class="speed-btn" data-speed="5" aria-pressed="false">5×</button>
+        <button type="button" class="speed-btn" data-speed="15" aria-pressed="false">15×</button>
+        <button type="button" class="speed-btn" data-speed="45" aria-pressed="false">45×</button>
+        <button type="button" class="speed-btn" data-speed="150" aria-pressed="false">150×</button>
+        <button type="button" class="speed-btn" data-speed="500" aria-pressed="false">500×</button>
+      </div>
+      <div class="popover-mobile-only">
+        <hr class="popover-sep" />
+        <button type="button" class="menu-item-btn" id="btnStepTickMenu">
+          <span class="hud-mono">+1T</span>
+          <span>Einzelner Tick vorwärts</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- World Actions Popover -->
+    <div id="worldActionsPopover" class="hud-popover hud-menu-popover" popover="auto">
+      <div class="popover-caption">Welt &amp; Spielstände</div>
+      <button type="button" class="menu-item-btn" id="btnOpenCheckpoints">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+          <polyline points="17 21 17 13 7 13 7 21" /><polyline points="7 3 7 8 15 8" />
+        </svg>
+        <span>Checkpoints &amp; Läufe…</span>
+      </button>
+      <button type="button" class="menu-item-btn" id="btnExportJson">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        <span>Population speichern (JSON)</span>
+      </button>
+      <button type="button" class="menu-item-btn" id="btnImportJson">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+        <span>Population laden (JSON)</span>
+      </button>
+      <input type="file" id="fileImportInput" accept=".json" class="visually-hidden" aria-label="JSON-Population importieren" />
+      <hr class="popover-sep" />
+      <button type="button" class="menu-item-btn" id="btnOpenHelpMenu">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" /><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" /><line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+        <span>Welt-Legende &amp; Hilfe (?)</span>
+      </button>
+      <button type="button" class="menu-item-btn popover-mobile-only" id="btnZenMenu">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" />
+          <line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" />
+        </svg>
+        <span>Zen-Modus (HUD ausblenden)</span>
+      </button>
+      <hr class="popover-sep" />
+      <button type="button" class="menu-item-btn menu-item-danger" id="btnResetWorld">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+        </svg>
+        <span>Presets &amp; Welt neu starten…</span>
+      </button>
+    </div>
+
+    <!-- Map Layer Switcher Popover (anchored upward to #btnMapLayerMenu) -->
+    <div id="mapLayerPopover" class="hud-popover layer-popover" popover="auto" aria-label="Karten-Ebenen">
+      <div class="layer-popover-header">
+        <span class="popover-caption">Biosphären-Kartenebene</span>
+        <kbd class="layer-kbd">L</kbd>
+      </div>
+      <div class="layer-option-list" role="group" aria-label="Karten-Layer auswählen">
+        <button type="button" class="layer-option-btn" data-map-layer="soil" aria-pressed="true">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #10b981, #785630, #a855f7);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Boden (E / Humus / Detritus)</span>
+            <span class="layer-desc">Nährstoffe, organischer Humus &amp; Fäulnis</span>
+          </span>
+          <kbd class="layer-kbd">⇧1</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="minerals" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #0f172a, #38bdf8, #c084fc);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Mineralien (M)</span>
+            <span class="layer-desc">Anorganischer Boden-Mineralpool (Liebig)</span>
+          </span>
+          <kbd class="layer-kbd">⇧2</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="temp_ice" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #bae6fd, #0284c7, #22c55e, #ef4444);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Temperatur &amp; Eis</span>
+            <span class="layer-desc">-20 °C bis +50 °C, Eisdecke &amp; Geothermie</span>
+          </span>
+          <kbd class="layer-kbd">⇧3</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="elevation" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #065f46, #65a30d, #92400e, #e2e8f0);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Relief &amp; Biome</span>
+            <span class="layer-desc">Höhenprofil, Feuchte-Biome &amp; UV-Gipfel</span>
+          </span>
+          <kbd class="layer-kbd">⇧4</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="pheromones" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #ef4444, #22c55e, #3b82f6);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Pheromone (RGB)</span>
+            <span class="layer-desc">R=Alarm (Ch0), G=Futter (Ch1), B=Pfad (Ch2)</span>
+          </span>
+          <kbd class="layer-kbd">⇧5</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="toxins" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #1e1b4b, #d946ef, #facc15);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Flora-Toxine</span>
+            <span class="layer-desc">Allelopathische Sekundärmetabolite im Boden</span>
+          </span>
+          <kbd class="layer-kbd">⇧6</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="spores" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #18181b, #e11d48, #fb923c);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Pathogen-Sporen</span>
+            <span class="layer-desc">Umwelt-Kontamination &amp; Infektionsherde</span>
+          </span>
+          <kbd class="layer-kbd">⇧7</kbd>
+        </button>
+        <button type="button" class="layer-option-btn" data-map-layer="shelters" aria-pressed="false">
+          <span class="layer-swatch" style="background: linear-gradient(135deg, #0f172a, #0ea5e9, #fbbf24);"></span>
+          <span class="layer-meta">
+            <span class="layer-name">Schutz-Mikroklima</span>
+            <span class="layer-desc">Thermische Pufferung durch Nester &amp; Felsen</span>
+          </span>
+          <kbd class="layer-kbd">⇧8</kbd>
+        </button>
+      </div>
+    </div>
+
+    <!-- Left Floating Drawer: Parameter-Labor (closed by default) -->
+    <aside class="hud-drawer hud-drawer-left" id="paramsDrawer" aria-labelledby="paramsDrawerTitle" hidden>
+      <div class="drawer-header">
+        <div class="drawer-title-group">
+          <h2 class="drawer-title" id="paramsDrawerTitle">Parameter-Labor</h2>
+          <span class="badge-dim" id="worldDimBadge">8000×6000</span>
         </div>
-      </section>
-
-      <!-- 2. User Training Preferences (Reward Shaping & Evolution) -->
-      <section class="panel-section">
-        <div class="section-header">
-          <span class="section-title">🎯 Trainings-Präferenz-Parameter</span>
-          <span class="badge-dim">Live RL + Genetik</span>
+        <div class="drawer-header-actions">
+          <button type="button" class="hud-btn" id="btnOpenPresetsLab" title="Szenario-Preset wählen &amp; Welt neu starten">Presets</button>
+          <button type="button" class="hud-btn hud-icon-btn" id="btnCloseParams" aria-label="Parameter-Labor schließen" title="Schließen (Esc)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
+      </div>
 
-        <div class="control-row">
-          <div class="control-label">
-            <span>🍏 Nahrungs-Priorität</span>
-            <span class="control-val" id="valPrefFood">1.60</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="pref_food" id="sliderPrefFood" min="0.0" max="4.0" step="0.1" value="1.6" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>🪙 Handel &amp; Geld-Sinn</span>
-            <span class="control-val" id="valPrefMoney">1.00</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="pref_money" id="sliderPrefMoney" min="0.0" max="4.0" step="0.1" value="1.0" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>🤝 Siedlungs-Sozialität</span>
-            <span class="control-val" id="valPrefSocial">0.80</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="pref_social" id="sliderPrefSocial" min="0.0" max="4.0" step="0.1" value="0.8" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>🏠 Heimkehr-Disziplin (Abend)</span>
-            <span class="control-val" id="valPrefHome">1.10</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="pref_home" id="sliderPrefHome" min="0.0" max="4.0" step="0.1" value="1.1" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>🧭 Entdeckerdrang (Exploration)</span>
-            <span class="control-val" id="valPrefExplore">0.35</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="pref_exploration" id="sliderPrefExplore" min="0.0" max="2.5" step="0.05" value="0.35" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>⚡ Online-Lernrate (Im Leben)</span>
-            <span class="control-val" id="valLearningRate">0.015</span>
-          </div>
-          <input type="range" class="pref-slider" data-key="learning_rate" id="sliderLearningRate" min="0.0" max="0.08" step="0.005" value="0.015" />
-        </div>
-
-        <div class="input-grid-2">
-          <div class="control-row">
-            <div class="control-label">
-              <span>🧬 Mutationsrate</span>
-              <span class="control-val" id="valMutRate">0.18</span>
+      <div class="drawer-scroll">
+        <!-- 1. Neural Network Architecture (48x16 Pillar 5) -->
+        <details class="hud-accordion-item" open>
+          <summary>
+            <span class="summary-label" id="netCortexHeading">Neuro-Kortex (48×16)</span>
+            <span class="badge-dim" id="netTopologyBadge">48 → 48 → 48 → 16</span>
+          </summary>
+          <div class="accordion-body">
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderNetDepth">Netztiefe (Hidden Layers)</label>
+                <span class="control-val" id="valNetDepth">2</span>
+              </div>
+              <input type="range" id="sliderNetDepth" min="1" max="6" step="1" value="2" />
             </div>
-            <input type="range" class="pref-slider" data-key="mutation_rate" id="sliderMutRate" min="0.01" max="0.60" step="0.02" value="0.18" />
-          </div>
-          <div class="control-row">
-            <div class="control-label">
-              <span>💥 Mutationsstärke</span>
-              <span class="control-val" id="valMutStrength">0.14</span>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderNetWidth">Netzbreite (Neuronen / Layer)</label>
+                <span class="control-val" id="valNetWidth">48</span>
+              </div>
+              <input type="range" id="sliderNetWidth" min="4" max="256" step="4" value="48" />
             </div>
-            <input type="range" class="pref-slider" data-key="mutation_strength" id="sliderMutStrength" min="0.02" max="0.50" step="0.02" value="0.14" />
-          </div>
-        </div>
-      </section>
 
-      <!-- 3. World, Settlement & Economy Rules -->
-      <section class="panel-section">
-        <div class="section-header">
-          <span class="section-title">🗺️ Weltgröße, Map &amp; Paradigma</span>
-          <span class="badge-dim" id="paradigmBadge">12-Wiegen</span>
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Welt-Skalierung (Multi-Cradle Topographie)</span>
-          </div>
-          <select class="select-input" id="selectScalePreset">
-            <option value="alife_emergent">🧬 Emergent ALife (8.000×6.000 · Kontinuierliche Biologie &amp; Gedächtnis)</option>
-            <option value="training_kindergarten">🌱 Kindergarten (4.800×3.600 · Perfekte Trainings-Arena)</option>
-            <option value="continent" selected>🌍 Kontinent (40.000×30.000 · 12 Wiegen · bis 20k Blobs)</option>
-            <option value="regional">🏔️ Regional (16.000×12.000 · 6 Wiegen · bis 8k Blobs)</option>
-            <option value="classic">🏝️ Klassik (4.800×3.600 · 1 Wiege · bis 1.2k Blobs)</option>
-          </select>
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Aktives Start-Paradigma (Reset bei Wechsel)</span>
-          </div>
-          <select class="select-input" id="selectStartParadigm">
-            <option value="curriculum" selected>🎓 Standard Curriculum (Wiege → Frontier)</option>
-            <option value="tabula_rasa">🧠 Tabula Rasa Hardcore (0% Vorwissen)</option>
-            <option value="rapid_exodus">🔥 Schneller Exodus (Kollabierende Wiege)</option>
-          </select>
-          <div class="paradigm-desc" id="paradigmDescText">
-            3 fragile Starter-Oasen je Wiege überweiden rasch → zwingt zum Durchbruch durch 6 asymmetrische Skill-Gates in die Sommer-Goldhaine &amp; Winter-Thermaloasen.
-          </div>
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Täglicher Oasen-Nahrungs-Wuchs</span>
-            <span class="control-val" id="valFoodSpawn">3600</span>
-          </div>
-          <input type="range" id="sliderFoodSpawn" min="40" max="10000" step="20" value="3600" />
-        </div>
-
-        <div class="control-row">
-          <div class="control-label">
-            <span>Überlebensbedarf / Tag (2x = Kind!)</span>
-            <span class="control-val" id="valSurvivalNeed">1.00 (2.00 = Kind)</span>
-          </div>
-          <input type="range" id="sliderSurvivalNeed" min="0.5" max="2.5" step="0.25" value="1.0" />
-        </div>
-
-        <div class="input-grid-2">
-          <div class="control-row">
-            <div class="control-label">
-              <span>Marktpreis / 1.0🍏</span>
-              <span class="control-val" id="valFoodPrice">5.0 🪙</span>
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderRecurrentDim" title="Anzahl rekurrenter Gedächtnis-Zellen für Kurzzeit-Erinnerung">Rekurrentes Gedächtnis</label>
+                <span class="control-val" id="valRecurrentDim">16</span>
+              </div>
+              <input type="range" id="sliderRecurrentDim" min="0" max="64" step="4" value="16" />
             </div>
-            <input type="range" id="sliderFoodPrice" min="1.0" max="15.0" step="0.5" value="5.0" />
-          </div>
-          <div class="control-row">
-            <div class="control-label">
-              <span>Max. Blobs / Haus</span>
-              <span class="control-val" id="valMaxResidents">6 🏠</span>
+
+            <div class="pillar-toggle-grid">
+              <label class="checkbox-row" for="chkBaldwin" title="Trennung von ererbtem Genom und lebenslangem Lernen (Baldwin-Effekt)">
+                <input type="checkbox" id="chkBaldwin" checked autocomplete="off" />
+                <span>Baldwin-Plastizität</span>
+              </label>
+              <label class="checkbox-row" for="chkComplexification" title="Evolutionäres Wachstum neuer Neuronen &amp; Synapsen durch Genduplikation (Ohno)">
+                <input type="checkbox" id="chkComplexification" checked autocomplete="off" />
+                <span>Ohno-Wachstum</span>
+              </label>
+              <label class="checkbox-row" for="chkGatedRecurrence" title="Steuerbare Gedächtnis-Gates für langfristige Zustandsspeicherung">
+                <input type="checkbox" id="chkGatedRecurrence" checked autocomplete="off" />
+                <span>Gated Recurrence</span>
+              </label>
+              <label class="checkbox-row" for="chkAbcdPlasticity" title="Dopamin-modulierte Hebb'sche Synapsen-Plastizität im Lebensverlauf">
+                <input type="checkbox" id="chkAbcdPlasticity" checked autocomplete="off" />
+                <span>ABCD-Dopamin</span>
+              </label>
+              <label class="checkbox-row" for="chkWiringCost" title="Energiekosten pro aktivem Neuron &amp; Synapse fördern modulare Gehirne">
+                <input type="checkbox" id="chkWiringCost" checked autocomplete="off" />
+                <span>Gehirn-Energiekosten</span>
+              </label>
             </div>
-            <input type="range" id="sliderMaxResidents" min="2" max="16" step="1" value="6" />
+
+            <div class="input-grid-2">
+              <div class="control-row">
+                <label class="control-label" for="selectActivation">Aktivierung</label>
+                <select class="select-input" id="selectActivation">
+                  <option value="tanh" selected>Tanh (-1..1)</option>
+                  <option value="relu">ReLU</option>
+                  <option value="gelu">GELU</option>
+                  <option value="silu">SiLU (Swish)</option>
+                </select>
+              </div>
+              <div class="control-row">
+                <label class="control-label" for="inputCustomLayers">Eigene Layer</label>
+                <input type="text" class="text-input" id="inputCustomLayers" placeholder="z.B. 64, 32" autocomplete="off" aria-describedby="customLayersError" />
+              </div>
+            </div>
+            <div class="field-error" id="customLayersError" hidden></div>
+
+            <div class="input-grid-2">
+              <button type="button" class="btn btn-primary" id="btnApplyNetMigrate" title="Ändert die Netz-Architektur unter Erhalt gelernter Gewichte">Live anpassen</button>
+              <button type="button" class="btn" id="btnApplyNetReset" title="Initialisiert alle Gehirne mit Zufallsgewichten neu (mit Bestätigung)">Neu init.…</button>
+            </div>
           </div>
-        </div>
-      </section>
+        </details>
+
+        <!-- 2. Online-RL & Evolution -->
+        <details class="hud-accordion-item" open>
+          <summary>
+            <span class="summary-label">Lernen (RL) &amp; Evolution</span>
+            <span class="badge-dim">Tabula Rasa</span>
+          </summary>
+          <div class="accordion-body">
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderLearningRate" title="Stärke des lebenslangen Verstärkungslernens innerhalb eines Blob-Lebens">Basis-Lernrate (RL)</label>
+                <span class="control-val" id="valLearningRate">0.015</span>
+              </div>
+              <input type="range" class="pref-slider" data-key="learning_rate" id="sliderLearningRate" min="0.0" max="0.08" step="0.002" value="0.015" />
+            </div>
+
+            <div class="input-grid-2">
+              <div class="control-row">
+                <div class="control-label">
+                  <label for="sliderMutRate">Mutationsrate</label>
+                  <span class="control-val" id="valMutRate">0.18</span>
+                </div>
+                <input type="range" class="pref-slider" data-key="mutation_rate" id="sliderMutRate" min="0.01" max="0.60" step="0.02" value="0.18" />
+              </div>
+              <div class="control-row">
+                <div class="control-label">
+                  <label for="sliderMutStrength">Mutationsstärke</label>
+                  <span class="control-val" id="valMutStrength">0.14</span>
+                </div>
+                <input type="range" class="pref-slider" data-key="mutation_strength" id="sliderMutStrength" min="0.02" max="0.50" step="0.02" value="0.14" />
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderWeightDecay" title="Täglicher leichter Gewichtsabbau verhindert Sättigung der Neuronen">Synaptischer Zerfall / Tag</label>
+                <span class="control-val" id="valWeightDecay">0.0015</span>
+              </div>
+              <input type="range" id="sliderWeightDecay" min="0.0000" max="0.0500" step="0.0005" value="0.0015" />
+            </div>
+          </div>
+        </details>
+
+        <!-- 3. Biosphäre v5 (P1–P8 Schalter & Orbital-Jahr) -->
+        <details class="hud-accordion-item">
+          <summary>
+            <span class="summary-label">Biosphären-Module (P1–P7)</span>
+            <span class="badge-dim" id="daysPerYearBadge">120 d/Yr</span>
+          </summary>
+          <div class="accordion-body">
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderDaysPerYear">Tage pro Orbitaljahr</label>
+                <span class="control-val" id="valDaysPerYear">120</span>
+              </div>
+              <input type="range" id="sliderDaysPerYear" min="40" max="365" step="5" value="120" />
+              <div class="days-year-presets" role="group" aria-label="Schnellwahl Tage pro Jahr">
+                <button type="button" class="btn days-year-preset-btn" data-dpy="60" aria-pressed="false">60d</button>
+                <button type="button" class="btn days-year-preset-btn btn-active" data-dpy="120" aria-pressed="true">120d</button>
+                <button type="button" class="btn days-year-preset-btn" data-dpy="365" aria-pressed="false">365d</button>
+              </div>
+            </div>
+
+            <div class="pillar-toggle-grid">
+              <label class="checkbox-row" for="chkP1Stoich" title="Energie (E) &amp; Mineralien (M) sind beide knapp und geschlossen erhalten">
+                <input type="checkbox" class="world-bool-switch" data-key="stoichiometry_enabled" id="chkP1Stoich" checked autocomplete="off" />
+                <span>P1 Mineral-Kreislauf</span>
+              </label>
+              <label class="checkbox-row" for="chkP2Climate" title="Jahreszeiten, Eiszeiten, Warmzeiten &amp; Vulkan-Winter">
+                <input type="checkbox" class="world-bool-switch" data-key="climate_epochs_enabled" id="chkP2Climate" checked autocomplete="off" />
+                <span>P2 Klima-Epochen</span>
+              </label>
+              <label class="checkbox-row" for="chkP3Flora" title="Pflanzen entwickeln chemische Abwehr-Toxine &amp; Samenbanken">
+                <input type="checkbox" class="world-bool-switch" data-key="flora_coevolution_enabled" id="chkP3Flora" checked autocomplete="off" />
+                <span>P3 Flora-Toxine</span>
+              </label>
+              <label class="checkbox-row" for="chkP4Pathogen" title="Koevolutionäre Erreger, Immunsystem (MHC) &amp; Endosymbionten">
+                <input type="checkbox" class="world-bool-switch" data-key="pathogens_enabled" id="chkP4Pathogen" checked autocomplete="off" />
+                <span>P4 Pathogene/MHC</span>
+              </label>
+              <label class="checkbox-row" for="chkP6Social" title="Beobachtungslernen &amp; kulturelle Weitergabe von Verhalten">
+                <input type="checkbox" class="world-bool-switch" data-key="social_learning_enabled" id="chkP6Social" checked autocomplete="off" />
+                <span>P6 Kultur/Imitation</span>
+              </label>
+              <label class="checkbox-row" for="chkP7Multicell" title="Zellbindungen, Kolonien, Gefäß-Austausch &amp; Arbeitsteilung">
+                <input type="checkbox" class="world-bool-switch" data-key="multicellular_enabled" id="chkP7Multicell" checked autocomplete="off" />
+                <span>P7 Multizellulär</span>
+              </label>
+            </div>
+
+            <label class="checkbox-row" for="chkLegacyScaffolding" title="Aktiviert ältere v4-Hilfsregeln für Nahrungsgilden (aus = reine biophysikalische Emergenz)">
+              <input type="checkbox" class="world-bool-switch" data-key="legacy_guild_scaffolding" id="chkLegacyScaffolding" autocomplete="off" />
+              <span>Legacy v4-Gildenmodus</span>
+            </label>
+          </div>
+        </details>
+
+        <!-- 4. Open-Ended Ecology, Thermodynamics & Climate -->
+        <details class="hud-accordion-item">
+          <summary>
+            <span class="summary-label">Ökologie &amp; Thermodynamik</span>
+          </summary>
+          <div class="accordion-body">
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderFoodSpawn" title="Täglicher Sonnenenergie-Zufluss für das Pflanzenwachstum">Solares Nahrungs-Budget / Tag</label>
+                <span class="control-val" id="valFoodSpawn">750</span>
+              </div>
+              <input type="range" id="sliderFoodSpawn" min="200" max="4000" step="50" value="750" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderClimateVar" title="Stärke zufälliger Klimaschwankungen (Ornstein-Uhlenbeck-Prozess)">Klima-Variabilität</label>
+                <span class="control-val" id="valClimateVar">0.25</span>
+              </div>
+              <input type="range" id="sliderClimateVar" min="0.00" max="0.80" step="0.05" value="0.25" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderDisturbanceRate" title="Mittlere Anzahl lokaler Umwelt-Störungen pro Tag">Störungs-Rate / Tag</label>
+                <span class="control-val" id="valDisturbanceRate">0.15</span>
+              </div>
+              <input type="range" id="sliderDisturbanceRate" min="0.00" max="0.60" step="0.02" value="0.15" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderLandscapeWander" title="Langsame Verschiebung fruchtbarer Boden-Zonen über die Zeit">Boden-Landschafts-Drift</label>
+                <span class="control-val" id="valLandscapeWander">0.008</span>
+              </div>
+              <input type="range" id="sliderLandscapeWander" min="0.000" max="0.100" step="0.004" value="0.008" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label">
+                <label for="sliderMaxPopCap" title="0 = unbegrenzt (nur durch Energie &amp; Mineralien limitiert)">Max. Populations-Limit (0 = frei)</label>
+                <span class="control-val" id="valMaxPopCap">Unbegrenzt</span>
+              </div>
+              <input type="range" id="sliderMaxPopCap" min="0" max="2500" step="100" value="0" />
+            </div>
+
+            <div class="input-grid-2">
+              <div class="control-row">
+                <div class="control-label">
+                  <label for="sliderInitialBlobs" title="Start-Population beim nächsten Welt-Neustart">Start-Blobs</label>
+                  <span class="control-val" id="valInitialBlobs">350</span>
+                </div>
+                <input type="range" id="sliderInitialBlobs" min="40" max="1200" step="10" value="350" />
+              </div>
+              <div class="control-row">
+                <div class="control-label">
+                  <label for="sliderTicksPerDay" title="Simulationsschritte pro Tag">Ticks / Tag</label>
+                  <span class="control-val" id="valTicksPerDay">600</span>
+                </div>
+                <input type="range" id="sliderTicksPerDay" min="180" max="1200" step="60" value="600" />
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
     </aside>
 
-    <!-- Center 2D World Stage -->
-    <section class="center-stage">
-      <div class="stage-toolbar">
-        <div class="tool-group">
-          <button class="btn btn-active god-tool-btn" data-tool="inspect" title="Blob anklicken &amp; Gehirn inspizieren">🔍 Inspizieren</button>
-          <button class="btn god-tool-btn" data-tool="spawn_food" title="Nahrungs-Cluster an Klickposition säen">🍏 +8 Nahrung</button>
-          <button class="btn god-tool-btn" data-tool="toggle_oasis" title="Klick auf Oase: Blüte/Dürre umschalten · Klick ins Ödland: Neue Oase erschaffen">🌴 Oase (Blüte/Dürre)</button>
-          <button class="btn god-tool-btn" data-tool="toggle_rock" title="Klick auf Fels: Abtragen · Klick ins Freie: Neuen Fels-Riegel bauen">🪨 Fels-Riegel</button>
-          <button class="btn god-tool-btn" data-tool="spawn_blob" title="Neuen Blob an Klickposition einsetzen">🧬 Blob setzen</button>
-          <button class="btn god-tool-btn" data-tool="gift_gold" title="Nächstem Blob +15 Gold schenken">🪙 +15 Gold</button>
-          <button class="btn" id="btnToggleVision" title="Sichtradien, Fühler, Gedächtnis &amp; Heimatlinien ein-/ausblenden">👁️ Sensorik</button>
-          <button class="btn btn-active" id="btnToggleZones" title="Konzentrische Trainings-Ringe &amp; Skill-Gates auf der Karte ein-/ausblenden">🗺️ Zonen</button>
+    <!-- Right Floating Drawer: Blob Inspector & Live Chronicle (closed by default) -->
+    <aside class="hud-drawer hud-drawer-right" id="inspectorDrawer" aria-labelledby="inspectorTitle" hidden>
+      <div class="drawer-header">
+        <div class="drawer-title-group">
+          <h2 class="drawer-title" id="inspectorTitle">Kein Blob gewählt</h2>
+          <span class="badge-dim" id="inspBadgeStats" hidden>Gen 1</span>
         </div>
-
-        <div class="kpi-strip">
-          <div class="kpi-item">Blobs: <strong id="kpiPopulation">100</strong></div>
-          <div class="kpi-item">Nahrung: <strong id="kpiFood">240</strong></div>
-          <div class="kpi-item" title="Fruchtbare Oasen auf der Karte">Oasen: <strong id="kpiOases">12🌴</strong></div>
-          <div class="kpi-item">Siedlungen: <strong id="kpiGroups">0</strong></div>
-          <div class="kpi-item" title="Pionier-Gründungen &amp; strategische Umzüge zu Oasen">Umzüge: <strong id="kpiMigrations">0🏕️</strong></div>
-          <div class="kpi-item">Handel: <strong id="kpiTrades">0</strong></div>
-          <div class="kpi-item" title="Erfolgreiche Raubzüge / Durch Wachtürme, Schluchten &amp; Clans abgewehrte Angriffe">Konflikt: <strong id="kpiRaids">0⚔️ / 0🛡️</strong></div>
-          <div class="kpi-item" title="Durchschnittliche soziale Reputation [-1..+1] &amp; Anzahl Geächteter (Outlaws ☠️)">Ruf: <strong id="kpiReputation">+0.00 (0☠️)</strong></div>
-          <div class="kpi-item" title="Gebaute Haus-Upgrades (🌾 Farm, 🏛️ Speicher, 🛡️ Wachturm)">Ausbau: <strong id="kpiUpgrades">0🏗️</strong></div>
-          <div class="kpi-item">Geburten: <strong id="kpiBirths">0</strong></div>
+        <div class="drawer-header-actions">
+          <button type="button" class="hud-btn hud-icon-btn" id="btnDeselectBlob" hidden aria-label="Blob abwählen" title="Auswahl aufheben">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" /><line x1="9" y1="9" x2="15" y2="15" /><line x1="15" y1="9" x2="9" y2="15" />
+            </svg>
+          </button>
+          <button type="button" class="hud-btn hud-icon-btn" id="btnCloseInspector" aria-label="Inspektor schließen" title="Schließen (Esc)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
       </div>
 
-      <div class="canvas-wrapper" id="canvasViewport" tabindex="0" role="region" aria-label="Interaktive 2D-Simulationswelt (Ziehen zum Bewegen, Mausrad zum Zoomen)">
-        <canvas id="worldCanvas" width="1200" height="800"></canvas>
+      <div class="drawer-subtabs" id="inspectorTablist" role="tablist" aria-label="Inspektor-Ansichten">
+        <button type="button" class="subtab-btn" role="tab" aria-selected="true" tabindex="0" data-insp-tab="agent" id="inspTabBtnAgent">
+          Agent &amp; Gehirn
+        </button>
+        <button type="button" class="subtab-btn" role="tab" aria-selected="false" tabindex="-1" data-insp-tab="chronicle" id="inspTabBtnChronicle">
+          <span>Verlauf &amp; Chronik</span>
+          <span class="badge-dim" id="eventsCountBadge">0</span>
+        </button>
+      </div>
 
-        <!-- Floating Camera & Zoom Overlay Controls -->
-        <div class="camera-hud">
-          <button class="btn btn-sm" id="btnCamFollow" title="Ausgewählten Blob automatisch mit der Kamera verfolgen">🎯 Blob folgen</button>
-          <button class="btn btn-sm" id="btnCamFit" title="Gesamte 4800×3600 Weltkarte einpassen">🗺️ Ganze Karte</button>
-          <button class="btn btn-sm" id="btnCamZoomIn" title="Hineinzoomen (+)">➕</button>
-          <span class="cam-zoom-badge" id="camZoomBadge">30%</span>
-          <button class="btn btn-sm" id="btnCamZoomOut" title="Herauszoomen (-)">➖</button>
-        </div>
-
-        <!-- Interactive World Minimap -->
-        <div class="minimap-card" title="Klicken oder Ziehen, um die Kamera über die 4800×3600 Karte zu bewegen">
-          <div class="minimap-header">
-            <span>🗺️ Weltkarte</span>
-            <span id="minimapCoords">X:2400 Y:1800</span>
+      <div class="drawer-scroll">
+        <!-- Panel 1: Selected Agent & 48x16 Neural Net -->
+        <section id="inspPanelAgent" class="drawer-panel" role="tabpanel" aria-labelledby="inspTabBtnAgent">
+          <!-- True Empty State when no blob is selected -->
+          <div class="insp-empty-state" id="inspEmptyState">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <h3 class="insp-empty-title">Kein Blob ausgewählt</h3>
+            <p class="insp-empty-desc">Klicke auf einen Blob in der Arena, um Energie, Mineralien, Neuro-Kortex, Immunsystem und Kolonie-Status live zu beobachten.</p>
           </div>
-          <canvas id="minimapCanvas" width="208" height="156"></canvas>
-        </div>
+
+          <div class="insp-agent-content" id="inspAgentContent" hidden>
+            <!-- Life Stage & Active Status Badges -->
+            <div class="v5-stage-badges" id="inspStageBadges">
+              <span class="stage-chip stage-chip--adult" id="inspLifeStageChip">● Adult</span>
+              <span class="stage-chip stage-chip--torpor" id="inspTorporChip" hidden>❄ Torpor</span>
+              <span class="stage-chip stage-chip--infected" id="inspInfectedChip" hidden>☣ Infiziert</span>
+              <span class="stage-chip stage-chip--symbiont" id="inspSymbiontChip" hidden>✦ Endosymbiont</span>
+            </div>
+
+            <!-- Dual Conservation E & M + Liebig Bottleneck -->
+            <section class="v5-card">
+              <div class="v5-card-head">
+                <h3 class="v5-card-title">Stoichiometrie (E &amp; M)</h3>
+                <span class="limiter-badge limiter-badge--energy" id="inspLiebigBadge" title="Knappste Ressource laut Liebig-Minimumgesetz">⚡ E-limitiert</span>
+              </div>
+              <div class="dual-meter-list">
+                <div class="dual-meter-row">
+                  <div class="dual-meter-head">
+                    <span>Energie (E)</span>
+                    <strong id="inspEnergy">-</strong>
+                  </div>
+                  <div class="dual-meter-track">
+                    <div class="dual-meter-fill dual-meter-fill--energy" id="barInspEnergy" style="width: 50%;"></div>
+                  </div>
+                </div>
+                <div class="dual-meter-row">
+                  <div class="dual-meter-head">
+                    <span>Mineralien (M)</span>
+                    <strong id="inspMineral">-</strong>
+                  </div>
+                  <div class="dual-meter-track">
+                    <div class="dual-meter-fill dual-meter-fill--mineral" id="barInspMineral" style="width: 50%;"></div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="stat-grid">
+              <div class="stat-box"><span>Magen / Depot</span><strong id="inspFoodToday">-</strong></div>
+              <div class="stat-box"><span>Alter / Kinder</span><strong id="inspAgeChildren">-</strong></div>
+              <div class="stat-box"><span>Signal / Umwelt</span><strong id="inspSignal">-</strong></div>
+              <div class="stat-box" title="Trophallaxis (T) · Bisse (B) · Nester (N) · Mining (M)"><span>Aktionen (T/B/N/M)</span><strong id="inspActions">-</strong></div>
+              <div class="stat-box"><span>Kum. Reward</span><strong id="inspReward">-</strong></div>
+              <div class="stat-box"><span>Fühler / Sicht</span><strong id="inspSenseReach">-</strong></div>
+            </div>
+
+            <!-- Thermal Performance Curve (P2) -->
+            <section class="v5-card">
+              <div class="v5-card-head">
+                <h3 class="v5-card-title">Thermik &amp; TPC (P2)</h3>
+                <span class="badge-dim" id="inspTpcMult" title="Thermischer Leistungsfaktor bei lokaler Temperatur">×1.00</span>
+              </div>
+              <div class="cortex-kv-grid">
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">T_opt ± σ_T</span>
+                  <span class="cortex-kv-v" id="inspTpcOpt">20.0 ± 8.0 °C</span>
+                </div>
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">T_lokal · Isolation</span>
+                  <span class="cortex-kv-v" id="inspTpcLocal">20.0 °C · 0%</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- Trophic Guild & Enzymes -->
+            <section class="panel-subblock guild-enzyme-block">
+              <div class="control-label">
+                <h3 class="v5-card-title">Trophische Gilde &amp; Enzyme</h3>
+                <span class="guild-badge guild-generalist" id="inspGuildBadge">Generalist</span>
+              </div>
+              <div class="enzyme-bars">
+                <div class="enzyme-row">
+                  <span class="enzyme-label">Flora</span>
+                  <div class="enzyme-bar-track"><div class="enzyme-bar-fill enzyme-fill-flora" id="barEnzFlora" style="width: 42%;"></div></div>
+                  <span class="enzyme-val" id="inspEnzFlora">42%</span>
+                </div>
+                <div class="enzyme-row">
+                  <span class="enzyme-label">Aas</span>
+                  <div class="enzyme-bar-track"><div class="enzyme-bar-fill enzyme-fill-carrion" id="barEnzCarrion" style="width: 29%;"></div></div>
+                  <span class="enzyme-val" id="inspEnzCarrion">29%</span>
+                </div>
+                <div class="enzyme-row">
+                  <span class="enzyme-label">Pilz</span>
+                  <div class="enzyme-bar-track"><div class="enzyme-bar-fill enzyme-fill-fungus" id="barEnzFungus" style="width: 29%;"></div></div>
+                  <span class="enzyme-val" id="inspEnzFungus">29%</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- 48x16 Live Brain Canvas + P5 Complexification & ABCD -->
+            <section class="panel-subblock">
+              <div class="control-label">
+                <h3 class="v5-card-title" id="inspBrainHeading">Gehirn-Aktivität (48 → 16)</h3>
+                <span class="control-val" id="inspParamCount">-</span>
+              </div>
+              <div class="mini-canvas-box">
+                <canvas id="nnCanvas" width="292" height="330" aria-label="Live Neuronales Netzwerk des ausgewählten Blobs (48 Eingänge, 16 Ausgänge)"></canvas>
+              </div>
+              <div class="cortex-kv-grid">
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">Aktive Neuronen</span>
+                  <span class="cortex-kv-v" id="inspCortexH">-</span>
+                </div>
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">Rekurrent (R_act)</span>
+                  <span class="cortex-kv-v" id="inspCortexR">-</span>
+                </div>
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">Modularität Q</span>
+                  <span class="cortex-kv-v" id="inspCortexQ">-</span>
+                </div>
+                <div class="cortex-kv">
+                  <span class="cortex-kv-k">Synapsen / Kosten</span>
+                  <span class="cortex-kv-v" id="inspCortexSyn">-</span>
+                </div>
+              </div>
+              <div class="abcd-chip-row" id="inspAbcdRow" title="ABCD-Hebb'sche Plastizitätsparameter (Layer 0)">
+                <span class="abcd-chip">A 0.00</span>
+                <span class="abcd-chip">B 0.00</span>
+                <span class="abcd-chip">C 0.00</span>
+                <span class="abcd-chip">D 0.00</span>
+                <span class="abcd-chip">η 0.000</span>
+              </div>
+            </section>
+
+            <!-- 4D Chemical Detox / Venom & Body Plan (P3 + P6) -->
+            <details class="hud-accordion-item" open>
+              <summary>
+                <span class="summary-label">4D Chemie, Panzer &amp; Sensorik</span>
+                <span class="badge-dim" id="inspDetoxCapBadge">Detox 0%</span>
+              </summary>
+              <div class="accordion-body">
+                <div class="control-label">
+                  <span>4D S³ Detox-Signatur</span>
+                  <span class="control-val" id="inspVenomArmorVal">Panzer 0% · Gift 0%</span>
+                </div>
+                <div class="vec-fingerprint" id="inspDetoxVec"></div>
+
+                <div class="control-label">
+                  <span>4D Gift-Signatur (Venom)</span>
+                </div>
+                <div class="vec-fingerprint" id="inspVenomVec"></div>
+
+                <div class="control-label">
+                  <span>Sensor-Simplex (Vis / Chem / Mech)</span>
+                  <span class="control-val" id="inspSensoryVal">33 / 33 / 33%</span>
+                </div>
+                <div class="sensory-simplex-bar" aria-hidden="true">
+                  <div class="sensory-seg--vis" id="barSenseVis" style="width: 33.3%;"></div>
+                  <div class="sensory-seg--chemo" id="barSenseChemo" style="width: 33.3%;"></div>
+                  <div class="sensory-seg--mech" id="barSenseMech" style="width: 33.4%;"></div>
+                </div>
+              </div>
+            </details>
+
+            <!-- 6D S^5 MHC Immunity, Infection & Endosymbiont (P4) -->
+            <details class="hud-accordion-item">
+              <summary>
+                <span class="summary-label">6D S⁵ MHC, Immunsystem &amp; Symbiose</span>
+                <span class="badge-dim" id="inspImmBadge">Gesund</span>
+              </summary>
+              <div class="accordion-body">
+                <div class="cortex-kv-grid">
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Infektion (Stamm / Last)</span>
+                    <span class="cortex-kv-v" id="inspInfVal">Keine</span>
+                  </div>
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Endosymbiont</span>
+                    <span class="cortex-kv-v" id="inspSymbVal">Keiner</span>
+                  </div>
+                </div>
+                <div class="control-label">
+                  <span>Diploid MHC-1 (S⁵)</span>
+                  <span class="control-val" id="inspImmInvest">Immun-Invest 0%</span>
+                </div>
+                <div class="vec-fingerprint vec-fingerprint--6" id="inspMhc1Vec"></div>
+                <div class="control-label">
+                  <span>Diploid MHC-2 (S⁵)</span>
+                </div>
+                <div class="vec-fingerprint vec-fingerprint--6" id="inspMhc2Vec"></div>
+              </div>
+            </details>
+
+            <!-- Multicellular Colony & Epigenetic Role (P7) -->
+            <details class="hud-accordion-item">
+              <summary>
+                <span class="summary-label">Kolonie &amp; Multizellularität (P7)</span>
+                <span class="badge-dim" id="inspColonyBadge">Solitär</span>
+              </summary>
+              <div class="accordion-body">
+                <div class="cortex-kv-grid">
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Koloniegröße / Grad</span>
+                    <span class="cortex-kv-v" id="inspColonySize">N=1 · deg 0/4</span>
+                  </div>
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Epigenetische Rolle</span>
+                    <span class="cortex-kv-v" id="inspEpigenRole">Solitär</span>
+                  </div>
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Vaskulär-Leitwert</span>
+                    <span class="cortex-kv-v" id="inspVascCond">0.00</span>
+                  </div>
+                  <div class="cortex-kv">
+                    <span class="cortex-kv-k">Haftung / HGT</span>
+                    <span class="cortex-kv-v" id="inspAttachHgt">0% / 0.00%</span>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <!-- Classic Morphology, Drives & Plasticity (9) -->
+            <details class="hud-accordion-item">
+              <summary>
+                <span class="summary-label">Morphologie, Triebe &amp; Plastizität</span>
+              </summary>
+              <div class="accordion-body">
+                <div class="genes-mini-grid">
+                  <div class="gene-pill"><span>Tempo</span><strong id="geneSpeed">-</strong></div>
+                  <div class="gene-pill"><span>Sicht</span><strong id="geneSense">-</strong></div>
+                  <div class="gene-pill"><span>Größe</span><strong id="geneSize">-</strong></div>
+                  <div class="gene-pill"><span>Metab.</span><strong id="geneMetab">-</strong></div>
+                  <div class="gene-pill"><span>Trieb E</span><strong id="geneDriveE">-</strong></div>
+                  <div class="gene-pill"><span>Schmerz</span><strong id="geneDriveP">-</strong></div>
+                  <div class="gene-pill"><span>Sozial</span><strong id="geneDriveS">-</strong></div>
+                  <div class="gene-pill"><span>Plast. LR</span><strong id="genePlasLr">-</strong></div>
+                  <div class="gene-pill"><span>Sigma Mut</span><strong id="geneSigmaMut">-</strong></div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- Panel 2: Secondary KPIs, History Sparkline & Chronicle -->
+        <section id="inspPanelChronicle" class="drawer-panel" role="tabpanel" aria-labelledby="inspTabBtnChronicle" hidden>
+          <div class="stat-grid">
+            <div class="stat-box" title="Trophallaxis heute (gesamt)"><span>Teilen</span><strong id="kpiTrophallaxis">0 (0)</strong></div>
+            <div class="stat-box" title="Prädations-Bisse heute (gesamt)"><span>Bisse</span><strong id="kpiBites">0 (0)</strong></div>
+            <div class="stat-box" title="Vorrat / Nest / Mining heute"><span>Nische</span><strong id="kpiNiche">0/0/0</strong></div>
+            <div class="stat-box"><span>Geburten</span><strong id="kpiBirths">0 (0)</strong></div>
+          </div>
+
+          <section class="panel-subblock">
+            <div class="control-label">
+              <h3 class="v5-card-title">Tages-Verlauf</h3>
+              <select class="select-input select-compact" id="selectChartMode" aria-label="Verlaufsdiagramm auswählen">
+                <option value="pop_births" selected>Pop &amp; Geburten/Tode</option>
+                <option value="interactions">Teilen, Bisse &amp; Nische</option>
+                <option value="genetics">Gene (Tempo / Sicht / Größe)</option>
+              </select>
+            </div>
+            <div class="mini-canvas-box">
+              <canvas id="chartCanvas" width="292" height="130" aria-label="Live Populations- und Interaktions-Diagramm"></canvas>
+            </div>
+          </section>
+
+          <section class="panel-subblock">
+            <div class="control-label">
+              <h3 class="v5-card-title">Welt-Chronik</h3>
+            </div>
+            <div class="event-feed" id="eventFeedContainer">
+              <div class="event-item">Warte auf erste Ereignisse…</div>
+            </div>
+          </section>
+        </section>
       </div>
-    </section>
+    </aside>
+
+    <!-- Active Map Layer Scale Legend (Bottom-Left — stays tucked neatly beneath #paramsDrawer) -->
+    <div class="map-legend-pill" id="mapLegendPill">
+      <div class="map-legend-title">
+        <span id="mapLegendName">Boden (E / Humus / Detritus)</span>
+        <kbd class="layer-kbd">L</kbd>
+      </div>
+      <div class="map-legend-bar" id="mapLegendBar" style="background: linear-gradient(90deg, #0b1218, #785630, #10b981, #a855f7);"></div>
+      <div class="map-legend-labels">
+        <span id="mapLegendMin">Karg</span>
+        <span id="mapLegendMid">Humus</span>
+        <span id="mapLegendMax">Fruchtbar</span>
+      </div>
+    </div>
+
+    <!-- Bottom-Center Unified Tool & Camera Dock -->
+    <div class="hud-dock" id="worldDock" role="toolbar" focusgroup="toolbar wrap" aria-label="Werkzeuge und Kamera-Steuerung" aria-controls="worldCanvas">
+      <div class="dock-group" role="group" aria-label="God-Werkzeuge">
+        <button type="button" class="dock-btn god-tool-btn btn-active" data-tool="inspect" aria-pressed="true" aria-label="Blob inspizieren (1)" title="Inspizieren (1)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn god-tool-btn" data-tool="spawn_food" aria-pressed="false" aria-label="8 Früchte säen (2)" title="+8 Früchte säen (2)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22V12" /><path d="M12 12C12 7 16 4 21 4c0 5-3 8-9 8z" /><path d="M12 14C12 9 8 6 3 6c0 5 3 8 9 8z" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn god-tool-btn" data-tool="toggle_rock" aria-pressed="false" aria-label="Fels-Riegel setzen oder entfernen (3)" title="Fels-Riegel (3)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 3 20 8 21 17 14 21 5 19 3 10 12 3" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn god-tool-btn" data-tool="spawn_blob" aria-pressed="false" aria-label="Neuen Blob setzen (4)" title="Blob setzen (4)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn god-tool-btn" data-tool="trigger_disturbance" aria-pressed="false" aria-label="Ökologische Störung auslösen (5)" title="Ökologische Störung (5)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+        </button>
+      </div>
+
+      <span class="dock-sep" role="separator" aria-orientation="vertical"></span>
+
+      <div class="dock-group" role="group" aria-label="Karten-Ebenen und Ansicht">
+        <button type="button" class="dock-btn btn-active" id="btnToggleVision" aria-pressed="true" aria-label="Sensorik-Overlay (Sichtkreis, Fühler &amp; IDs) umschalten (V)" title="Sensorik-Overlay: Sicht, Fühler &amp; IDs (V)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" /><circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn btn-active" id="btnToggleSoilHeatmap" aria-pressed="true" aria-label="Karten-Heatmap ein- oder ausblenden (H)" title="Karten-Heatmap (H)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 12 12 17 22 12" />
+            <polyline points="2 17 12 22 22 17" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="dock-btn dock-layer-btn"
+          id="btnMapLayerMenu"
+          popovertarget="mapLayerPopover"
+          aria-expanded="false"
+          aria-label="Kartenebene wechseln (L)"
+          title="Kartenebene wechseln (L / Shift+1..8)"
+        >
+          <span class="dock-layer-chip" id="activeLayerChip">Boden</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="18 15 12 9 6 15" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn" id="btnToggleGuildColors" aria-pressed="false" aria-label="Trophische Gilden-Farben umschalten (G)" title="Gilden-Farben (G)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="9" cy="9" r="3.5" /><circle cx="16.5" cy="9.5" r="2.5" /><circle cx="12.5" cy="16.5" r="3" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn" id="btnCamFollow" aria-pressed="false" aria-label="Ausgewähltem Blob folgen (F)" title="Blob folgen (F)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.5" />
+            <line x1="12" y1="2" x2="12" y2="5" /><line x1="12" y1="19" x2="12" y2="22" />
+            <line x1="2" y1="12" x2="5" y2="12" /><line x1="19" y1="12" x2="22" y2="12" />
+          </svg>
+        </button>
+        <button type="button" class="dock-btn" id="btnCamFit" aria-label="Welt einpassen (0)" title="Welt einpassen (0)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+          </svg>
+        </button>
+
+        <div class="zoom-readout-group">
+          <button type="button" class="dock-btn" id="btnCamZoomOut" aria-label="Herauszoomen (-)" title="Herauszoomen (-)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
+          <span class="cam-zoom-badge" id="camZoomBadge">15% · MAKRO</span>
+          <button type="button" class="dock-btn" id="btnCamZoomIn" aria-label="Hineinzoomen (+)" title="Hineinzoomen (+)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
+        </div>
+
+        <button type="button" class="dock-btn btn-active" id="btnToggleMinimap" aria-pressed="true" aria-controls="minimapCard" aria-label="Weltkarte ein- oder ausblenden (M)" title="Weltkarte (M)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6" />
+            <line x1="8" y1="2" x2="8" y2="18" /><line x1="16" y1="6" x2="16" y2="22" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Trophic Guild Color Legend Pill (shown when Guild Colors active) -->
+    <div class="guild-legend-pill" id="guildLegendPill" hidden>
+      <span class="guild-legend-item"><span class="guild-legend-dot" style="background: #22c55e;"></span>Herbivor</span>
+      <span class="guild-legend-item"><span class="guild-legend-dot" style="background: #f97316;"></span>Aasfresser</span>
+      <span class="guild-legend-item"><span class="guild-legend-dot" style="background: #a855f7;"></span>Saprophyt</span>
+      <span class="guild-legend-item"><span class="guild-legend-dot" style="background: #38bdf8;"></span>Generalist</span>
+    </div>
+
+    <!-- Compact Bottom-Right World Minimap -->
+    <div class="minimap-card" id="minimapCard">
+      <div class="minimap-header">
+        <span>Welt</span>
+        <span id="minimapCoords">(4000, 3000)</span>
+      </div>
+      <canvas id="minimapCanvas" width="168" height="126" aria-label="Miniaturkarte zum Springen per Klick oder Ziehen"></canvas>
+    </div>
   </main>
 
-  <script src="/static/app.js?v=8"></script>
+  <!-- Native Modal Dialog 1: Presets & World Reset Confirmation -->
+  <dialog id="resetConfirmDialog" class="app-dialog app-dialog--wide" aria-labelledby="resetDialogTitle" closedby="any">
+    <div class="dialog-header">
+      <h1 class="dialog-title" id="resetDialogTitle">Neue Welt starten &amp; Szenario-Preset</h1>
+      <button type="button" class="hud-btn hud-icon-btn dialog-close-btn" data-dialog-close aria-label="Dialog schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <p class="dialog-warning">
+        Die aktuelle Simulation wird ersetzt. Tipp: Speichere vorher bei Bedarf einen Checkpoint unter <strong>Checkpoints &amp; Läufe</strong>.
+      </p>
+      <div class="preset-grid" id="presetCardsGrid" role="radiogroup" aria-label="Szenario-Preset wählen">
+        <div class="skeleton-shimmer"></div>
+      </div>
+      <div class="dialog-seed-row">
+        <label for="inputResetSeed">Zufalls-Seed (optional, leer = zufällig)</label>
+        <input type="number" class="text-input" id="inputResetSeed" placeholder="z.B. 42" autocomplete="off" />
+      </div>
+    </div>
+    <form method="dialog" class="dialog-footer">
+      <button type="submit" value="cancel" class="btn" autofocus>Abbrechen</button>
+      <button type="submit" value="confirm" class="btn btn-danger" id="btnConfirmReset">Welt neu starten</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 2: Confirm Neural Net Re-Initialization -->
+  <dialog id="netResetConfirmDialog" class="app-dialog" aria-labelledby="netResetDialogTitle" closedby="any">
+    <div class="dialog-header">
+      <h1 class="dialog-title" id="netResetDialogTitle">Alle Gehirne neu initialisieren?</h1>
+      <button type="button" class="hud-btn hud-icon-btn dialog-close-btn" data-dialog-close aria-label="Dialog schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <p class="dialog-copy">
+        Alle lebenden Blobs erhalten zufällige Startgewichte mit der gewählten Architektur. Evolvierte Verhaltensmuster und gelernte Gewichte gehen dabei verloren.
+      </p>
+    </div>
+    <form method="dialog" class="dialog-footer">
+      <button type="submit" value="cancel" class="btn" autofocus>Abbrechen</button>
+      <button type="submit" value="confirm" class="btn btn-danger" id="btnConfirmNetReset">Gehirne neu initialisieren</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 3: Checkpoints & Saved Runs -->
+  <dialog id="checkpointsDialog" class="app-dialog app-dialog--wide" aria-labelledby="checkpointsDialogTitle" closedby="any">
+    <div class="dialog-header">
+      <h1 class="dialog-title" id="checkpointsDialogTitle">Checkpoints &amp; Gespeicherte Läufe</h1>
+      <button type="button" class="hud-btn hud-icon-btn dialog-close-btn" data-dialog-close aria-label="Dialog schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="checkpoint-save-bar">
+        <label for="inputCheckpointName" class="visually-hidden">Checkpoint-Name</label>
+        <input type="text" class="text-input" id="inputCheckpointName" placeholder="Name (optional, z.B. eiszeit_tag120)" autocomplete="off" />
+        <button type="button" class="btn btn-primary" id="btnSaveCheckpoint">Checkpoint speichern</button>
+        <button type="button" class="btn" id="btnRefreshCheckpoints" aria-label="Liste aktualisieren" title="Aktualisieren">↻</button>
+      </div>
+      <div class="checkpoint-list" id="checkpointsList">
+        <div class="skeleton-shimmer"></div>
+      </div>
+    </div>
+    <form method="dialog" class="dialog-footer">
+      <button type="submit" value="close" class="btn" autofocus>Schließen</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 4: World Legend, Glossary & Keyboard Shortcuts (?) -->
+  <dialog id="helpLegendDialog" class="app-dialog app-dialog--wide" aria-labelledby="helpDialogTitle" closedby="any">
+    <div class="dialog-header">
+      <h1 class="dialog-title" id="helpDialogTitle">Welt-Legende, Glossar &amp; Steuerung</h1>
+      <button type="button" class="hud-btn hud-icon-btn dialog-close-btn" data-dialog-close aria-label="Hilfe schließen">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body help-dialog-body">
+      <section class="help-section">
+        <h2 class="help-section-title">Nahrung, Flora &amp; Terrain</h2>
+        <div class="legend-grid">
+          <div class="legend-entry"><span class="legend-shape legend-shape--circle" style="background: #34d399;"></span><span><strong>Reife Frucht</strong> — Pflanzliche Hauptnahrung</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--circle" style="background: #fbbf24;"></span><span><strong>Goldfrucht</strong> — Energiereiche Frucht</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--diamond" style="background: #a3e635;"></span><span><strong>Keimling</strong> — Junge, wachsende Pflanze</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--diamond" style="background: #fb7185;"></span><span><strong>Aas / Kadaver</strong> — Nährstoffreich für Aasfresser</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--circle" style="background: #c084fc;"></span><span><strong>Pilz</strong> — Zersetzer auf Detritus (Saprophyten)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--square" style="background: #f59e0b;"></span><span><strong>Vorrat (Depot)</strong> — Von einem Blob vergraben</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring" style="border-color: #d946ef;"></span><span><strong>Toxin-Ring</strong> — Giftige Flora (Detox nötig)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring" style="border-color: #f43f5e;"></span><span><strong>Kontaminiert</strong> — Überträgt Pathogene</span></div>
+        </div>
+      </section>
+
+      <section class="help-section">
+        <h2 class="help-section-title">Blob-Symbole (Mikro- &amp; Meso-Zoom)</h2>
+        <div class="legend-grid">
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring" style="border-color: #10b981;"></span><span><strong>Außenbogen</strong> — Energie-Füllstand (Blau/Grün/Gold)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring legend-shape--dashed" style="border-color: #e2e8f0;"></span><span><strong>Gestrichelter weißer Ring</strong> — Panzerung (Armor)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring" style="border-color: #bae6fd;"></span><span><strong>Eis-Kristallring</strong> — Torpor (Energiespar-Ruhe)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring legend-shape--dashed" style="border-color: #f43f5e;"></span><span><strong>Pulsierender roter Ring</strong> — Aktive Infektion</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--circle" style="background: #2dd4bf;"></span><span><strong>Türkiser Innenpunkt</strong> — Nützlicher Endosymbiont</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--circle" style="background: #e879f9;"></span><span><strong>Violetter Nasenpunkt</strong> — Gift-Stachel (Venom)</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--line" style="background: #7dd3fc;"></span><span><strong>Leuchtende Fäden</strong> — Multizelluläre Kolonie</span></div>
+          <div class="legend-entry"><span class="legend-shape legend-shape--ring" style="border-color: #fbbf24;"></span><span><strong>Goldene Krone / Mint-Ring</strong> — Ältester / Jungtier</span></div>
+        </div>
+      </section>
+
+      <section class="help-section">
+        <h2 class="help-section-title">Kurz-Glossar</h2>
+        <dl class="glossary-list">
+          <div><dt>ΔE &amp; ΔM (Dual-Erhaltung)</dt><dd>Überwacht, dass weder Energie (E) noch Mineralien (M) aus dem Nichts entstehen. Werte nahe 0 bestätigen exakte Physik.</dd></div>
+          <div><dt>Stoichiometrie &amp; Liebig</dt><dd>Blobs brauchen sowohl Energie als auch Mineralien zum Wachsen. Die knappere Ressource begrenzt Wachstum und Fortpflanzung.</dd></div>
+          <div><dt>Klima-Epochen &amp; TPC</dt><dd>Langfristige Eiszeiten, Warmzeiten und Vulkanwinter verändern lokale Temperaturen; jeder Blob hat eine evolvierte Wohlfühltemperatur (T_opt).</dd></div>
+          <div><dt>Baldwin, ABCD &amp; Ohno</dt><dd>Blobs lernen im Leben per Dopamin-Plastizität (ABCD), vererben Basisfähigkeiten (Baldwin) und können durch Genduplikation (Ohno) größere Gehirne entwickeln.</dd></div>
+          <div><dt>6D MHC &amp; Endosymbionten</dt><dd>Diploides Immunsystem gegen Pathogene. Friedliche Erreger können dauerhaft als nützliche Endosymbionten integriert werden.</dd></div>
+        </dl>
+      </section>
+
+      <section class="help-section">
+        <h2 class="help-section-title">Steuerung &amp; Tastenkürzel</h2>
+        <div class="shortcut-grid">
+          <div class="shortcut-item"><kbd>Leertaste</kbd><span>Pause / Start</span></div>
+          <div class="shortcut-item"><kbd>P</kbd><span>Parameter-Labor</span></div>
+          <div class="shortcut-item"><kbd>I</kbd><span>Blob-Inspektor</span></div>
+          <div class="shortcut-item"><kbd>L</kbd><span>Nächste Kartenebene</span></div>
+          <div class="shortcut-item"><kbd>⇧1</kbd>–<kbd>⇧8</kbd><span>Kartenebene direkt</span></div>
+          <div class="shortcut-item"><kbd>1</kbd>–<kbd>5</kbd><span>God-Werkzeuge</span></div>
+          <div class="shortcut-item"><kbd>V</kbd><span>Sensorik-Overlay</span></div>
+          <div class="shortcut-item"><kbd>H</kbd><span>Heatmap ein/aus</span></div>
+          <div class="shortcut-item"><kbd>G</kbd><span>Gilden-Farben</span></div>
+          <div class="shortcut-item"><kbd>F</kbd><span>Ausgewähltem Blob folgen</span></div>
+          <div class="shortcut-item"><kbd>M</kbd><span>Weltkarte</span></div>
+          <div class="shortcut-item"><kbd>Z</kbd><span>Zen-Modus</span></div>
+          <div class="shortcut-item"><kbd>0</kbd><span>Welt einpassen</span></div>
+          <div class="shortcut-item"><kbd>+</kbd> / <kbd>-</kbd><span>Zoomen</span></div>
+          <div class="shortcut-item"><kbd>WASD</kbd> / <kbd>↑↓←→</kbd><span>Kamera bewegen</span></div>
+          <div class="shortcut-item"><kbd>?</kbd><span>Diese Hilfe öffnen</span></div>
+        </div>
+      </section>
+    </div>
+    <form method="dialog" class="dialog-footer">
+      <button type="submit" value="close" class="btn btn-primary" autofocus>Verstanden</button>
+    </form>
+  </dialog>
+
+  <!-- Accessible Persistent Toast Notification Container (top-layer popover="manual") -->
+  <div id="toastRegion" class="toast-region" popover="manual" role="region" aria-label="Benachrichtigungen"></div>
+
+  <div id="srLiveStatus" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

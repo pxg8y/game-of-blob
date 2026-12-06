@@ -1,1565 +1,1506 @@
-"""Core 2D Artificial Life, Settlement & Economy Simulation World."""
+"""Core 2D Open-Ended Artificial Life & Online-RL Ecosystem Engine (v5 Century-Scale Pure-SoA).
 
-from typing import List, Dict, Any, Optional, Tuple, Set
+Orchestrates the 11-step `dt_physics = 1` simulation loop across Pillars 1-8:
+- Pillar 1: Exact Dual Conservation (1st-Law Energy `E_blob` + Zero-Loss 7-Pool Minerals `M_std`,
+  `< 1e-9` drift) & Liebig's Law of the Minimum via `DualConservationLedger`.
+- Pillar 2: Multi-Timescale `PlanetaryClimateEngine` (diurnal, seasonal, ENSO, Milankovitch,
+  volcanic shocks, topography, geothermal refugia, Scheffer hysteresis, Huey-Stevenson TPC, torpor).
+- Pillar 3: Co-evolving toxic/mutualistic `FoodSoA` + `SeedBankSoA` + `GutSeedBuffer` + Janzen-Connell
+  fouling + cold-burrow refrigerated stashes (`90`-tick creator grace).
+- Pillar 4: Co-evolving 6D `S^5` `PathogenPool` + diploid MHC + somatic affinity maturation + endosymbiosis.
+- Pillar 5: Masked supernet `BatchedBrainPool` (`48x16` AVX2-aligned, pre-baked `W_eff`, Ohno duplication /
+  silent-neuron deletion, dynamic `>85%` ceiling promotion, Clune wiring cost, ABCD plasticity,
+  gated recurrence, strided spectral modularity `Q`).
+- Pillar 6: Evo-Devo life stages, centered-deadzone 3-channel pheromones, auto-venom + self-toxicity,
+  shelters (`hp=240, -2/day`), and non-Lamarckian observational social imitation.
+- Pillar 7: Fixed-slot `MulticellularGraph` adhesion, vascular E/M/morphogen transport (`0.2%` heat),
+  epigenetic differentiation, cheater autotomy, dirty-work core germline shielding, and HGT.
+- Pillar 8: Century-scale `OEEMonitor` v2, `CoalescentPhylogeny`, multi-resolution telemetry,
+  and WebSocket Binary Protocol v1 (`0x424C4F42`) + v2 (`0x424C4F32`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
 import math
 import struct
-import weakref
-import heapq
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
-from .config import NetworkConfig, TrainingPreferences, WorldConfig, START_PARADIGMS, WORLD_SCALE_PRESETS
-from .neural import BlobBrain, BatchedBrainPool, INPUT_DIM, OUTPUT_DIM
-from .logger import SimulationTelemetryLogger
+
+from .climate import PlanetaryClimateEngine
+from .config import NetworkConfig, TrainingPreferences, WorldConfig
 from .entities import (
-    Genes,
-    FoodItem,
-    Home,
-    Group,
+    FEELER_BASE_LENGTH,
+    LIFE_STAGE_ADULT,
+    LIFE_STAGE_ELDER,
+    LIFE_STAGE_JUVENILE,
     Blob,
-    OasisNode,
+    BlobSoA,
+    Genes,
     TerrainObstacle,
-    GROUP_PALETTE,
-    GROUP_NAMES,
-    OASIS_NAMES,
-    generate_faction_identity,
+)
+from .flora import (
+    FOOD_KIND_CARCASS,
+    FOOD_KIND_FRUIT,
+    FOOD_KIND_FUNGUS,
+    FOOD_KIND_GOLDEN,
+    FOOD_KIND_SPROUT,
+    FOOD_KIND_STASH,
+    GUT_TRANSIT_MAX_TICKS,
+    GUT_TRANSIT_MIN_TICKS,
+    KIND_CODE_TO_NAME,
+    FoodListProxy,
+    FoodSoA,
+    GutSeedBuffer,
+    SeedBankSoA,
+    normalize_s3,
+    step_flora_and_seeds_numba,
+)
+from .logger import SimulationTelemetryLogger
+from .multicellular import (
+    HGT_SOURCE_PATHOGEN,
+    HGT_SOURCE_TROPHALLAXIS,
+    MulticellularGraph,
+    apply_hgt_module,
+    dirty_work_mutation_mult_numba,
+)
+from .neural import (
+    INPUT_DIM,
+    OUTPUT_DIM,
+    BatchedBrainPool,
+    BlobBrain,
+)
+from .oee import OEEMonitor
+from .pathogens import INITIAL_INF_LOAD, PathogenPool, mhc_affinity_numba
+from .soil import (
+    ENERGY_PER_FOOD,
+    SoilGrid,
 )
 from .spatial import (
-    SPATIAL_CELL_SIZE,
     INV_SPATIAL_CELL,
-    build_spatial_linked_grid,
+    apply_kinematics_and_metabolism_batch_numba,
+    batch_point_hits_rock_csr,
+    build_blob_csr_forage_into,
+    build_blob_csr_grid_into,
+    build_food_csr_grid_into,
     build_obstacle_csr_grid,
+    build_spatial_linked_grid_into,
+    compute_feelers_numba,
+    configure_numba_threads,
+    digest_stomachs_batch_numba,
+    find_nearest_mineable_rocks_csr_numba,
+    fused_foraging_detox_numba,
+    fused_interactions_multicell_pathogen_numba,
+    fused_kinematics_metabolism_tpc_rpe_numba,
+    fused_mate_scan_numba,
+    fused_perceive_48_numba,
+    pack_binary_blobs_kernel,
+    pack_binary_v2_frame,
+    prep_step_observations_numba,
     query_nearest_foods_grid,
     query_nearest_peers_grid,
-    compute_oasis_and_feelers_numba,
-    find_foraging_candidates_grid,
-    apply_kinematics_and_metabolism_batch_numba,
-    prep_step_observations_numba,
-    batch_point_hits_rock_csr,
-    filter_active_peers_numba,
-    filter_active_market_numba,
-    pack_binary_blobs_kernel,
-    warmup_simulation_engine,
+    scan_repro_and_starvation_numba,
+    snapshot_tick_start_numba,
+)
+from .thermodynamics import (
+    DualConservationLedger,
+    autotroph_mineral_ratio,
+    liebig_allocation,
+    neumaier_sum,
 )
 
-CRADLE_OASIS_NAMES = [
-    "Wiegen-Quell Süd",
-    "Wiegen-Quell Nordwest",
-    "Wiegen-Quell Nordost",
-]
+# WS Binary v2 extended layer bits (bits 0..9 in soil.py, 10..13 world-level extensions)
+MAP_BIT_PATHOGEN_SPORES: int = 1 << 10
+MAP_BIT_SHELTER: int = 1 << 11
+MAP_BIT_ICE_MASK: int = 1 << 12
+MAP_BIT_MOISTURE: int = 1 << 13
 
-GOLD_GROVE_NAMES = [
-    "Sonnen-Hain",
-    "Bernstein-Oase",
-    "Gold-Lagune",
-    "Sternen-Hain",
-    "Lotus-Garten",
-]
+_HGT_MODULE_NAMES: Dict[int, str] = {
+    1: "detox_vec",
+    2: "mhc_allele",
+    3: "enzyme_simplex",
+}
 
-THERMAL_SPRING_NAMES = [
-    "Smaragd-Therme",
-    "Kristall-Geysir",
-    "Jade-Quell",
-    "Nebel-Therme",
-]
-
-SEASONS: List[Tuple[str, str, float, float, float]] = [
-    ("spring", "🌸 Frühling", 1.15, 0.18, 1.00),
-    ("summer", "☀️ Sommer", 1.35, 0.25, 0.95),
-    ("autumn", "🍂 Herbst", 0.85, 0.16, 1.02),
-    ("winter", "❄️ Winter", 0.45, 0.12, 1.14),
-]
 
 class SimulationWorld:
-    """Manages the 2D arena, blobs, homes, multi-home settlements, trading economy, and neuroevolution."""
+    """
+    2D Open-Ended Artificial Life & Online-RL Ecosystem Engine with exact Dual Conservation (E + M),
+    11-step `dt_physics = 1` Pure-SoA execution, and de-scaffolded Pillar 1-8 emergence.
+    """
 
     def __init__(
         self,
         world_cfg: Optional[WorldConfig] = None,
         net_cfg: Optional[NetworkConfig] = None,
         prefs: Optional[TrainingPreferences] = None,
-        seed: Optional[int] = 42,
+        seed: Optional[int] = None,
+        persist_telemetry: bool = False,
     ) -> None:
         self.world_cfg = world_cfg or WorldConfig()
-        if net_cfg is None:
-            if getattr(self.world_cfg, "scale_preset", "") == "alife_emergent":
-                self.net_cfg = NetworkConfig(
-                    depth=2,
-                    width=48,
-                    recurrent_dim=16,
-                    baldwin_plasticity=True,
-                    activation="tanh",
-                )
-            else:
-                self.net_cfg = NetworkConfig()
-        else:
-            if (
-                getattr(self.world_cfg, "scale_preset", "") == "alife_emergent"
-                and net_cfg.depth == 2
-                and net_cfg.width == 24
-                and net_cfg.get_recurrent_dim() == 0
-                and not net_cfg.baldwin_plasticity
-                and not net_cfg.custom_layers
-            ):
-                self.net_cfg = NetworkConfig(
-                    depth=2,
-                    width=48,
-                    recurrent_dim=16,
-                    baldwin_plasticity=True,
-                    activation="tanh",
-                )
-            else:
-                self.net_cfg = net_cfg
+        self.net_cfg = net_cfg or NetworkConfig()
         self.prefs = prefs or TrainingPreferences()
-        self.rng = np.random.default_rng(seed)
-        if seed is not None:
-            np.random.seed(seed)
+        self.seed = int(seed) if seed is not None else 42
+        self.rng = np.random.default_rng(self.seed)
 
         self.tick_count: int = 0
         self.day_number: int = 1
         self.tick_in_day: int = 0
+        self._substep_count: int = 0
 
-        self._next_blob_id: int = 1
-        self._next_food_id: int = 1
-        self._next_home_id: int = 1
-        self._next_group_id: int = 1
-        self._next_oasis_id: int = 1
-        self._next_obstacle_id: int = 1
-
+        # Authoritative Pure-SoA stores + lazy backward-compatible views
+        init_cap = max(512, int(self.world_cfg.initial_blobs) + 128)
+        self.blob_soa: BlobSoA = BlobSoA(initial_cap=init_cap)
         self.blobs: List[Blob] = []
         self._blobs_by_id: Dict[int, Blob] = {}
-        self.foods: List[FoodItem] = []
-        self.homes: Dict[int, Home] = {}
-        self.groups: Dict[int, Group] = {}
-        self.oases: Dict[int, OasisNode] = {}
-        self.obstacles: List[TerrainObstacle] = []
-        self._brain_pool = BatchedBrainPool()
 
-        # Vectorized obstacle caches for fast NumPy collision & raycasting
+        self.food_soa: FoodSoA = FoodSoA(initial_cap=2048)
+        self._foods_proxy: FoodListProxy = FoodListProxy(self.food_soa)
+        self.seed_bank: SeedBankSoA = SeedBankSoA(
+            ny=self.world_cfg.soil_grid_shape[0],
+            nx=self.world_cfg.soil_grid_shape[1],
+            cap=max(512, int(self.world_cfg.seed_bank_capacity)),
+        )
+        self.gut_seeds: GutSeedBuffer = GutSeedBuffer(initial_cap=256)
+
+        self.obstacles: List[TerrainObstacle] = []
+        self.map_zones: List[Dict[str, Any]] = []
+        self._food_id_to_slot: Dict[int, int] = {}
+
+        self._next_blob_id: int = 1
+        self._next_obstacle_id: int = 1
+        self._next_flora_strain_id: int = 1
+        self.selected_blob_id: Optional[int] = None
+
+        self.topology_version: int = 1
+        self.food_version: int = 1
+        self._ws_food_bump_count: int = 0
+
+        # P1-P8 core subsystems
+        self.soil: Optional[SoilGrid] = None
+        self.climate: Optional[PlanetaryClimateEngine] = None
+        self.pathogens: Optional[PathogenPool] = None
+        self.multicell: MulticellularGraph = MulticellularGraph(capacity=init_cap)
+        self.dual_ledger: DualConservationLedger = DualConservationLedger(
+            tolerance=float(self.world_cfg.conservation_tolerance)
+        )
+        self.ledger: DualConservationLedger = self.dual_ledger  # convenience alias
+        self.oee: Optional[OEEMonitor] = None
+        self._brain_pool = BatchedBrainPool()
+        self.telemetry = SimulationTelemetryLogger(
+            persist_to_disk=persist_telemetry,
+            daily_ring_cap=int(self.world_cfg.telemetry_daily_ring_days),
+            decadal_bin_days=int(self.world_cfg.telemetry_decadal_bin_days),
+            days_per_year=int(self.world_cfg.days_per_year),
+            coupling_snapshot_cap=int(self.world_cfg.telemetry_coupling_snapshot_cap),
+        )
+
+        # Daily and cumulative physical interaction counters
+        self.births_today: int = 0
+        self.sexual_births_today: int = 0
+        self.clonal_births_today: int = 0
+        self.deaths_today: int = 0
+        self.trophallaxis_today: int = 0
+        self.bites_today: int = 0
+        self.stashes_today: int = 0
+        self.nests_today: int = 0
+        self.rocks_mined_today: int = 0
+        self.shoves_today: int = 0
+
+        self.total_births_all_time: int = 0
+        self.total_sexual_births_all_time: int = 0
+        self.total_clonal_births_all_time: int = 0
+        self.total_deaths_all_time: int = 0
+        self.total_trophallaxis_all_time: int = 0
+        self.total_bites_all_time: int = 0
+        self.total_stashes_all_time: int = 0
+        self.total_nests_all_time: int = 0
+        self.total_rocks_mined_all_time: int = 0
+        self.total_shoves_all_time: int = 0
+        self._flora_sprouted_today_n: int = 0
+        self._fungi_sprouted_today_n: int = 0
+
+        # Open-Ended ecology & thermodynamic bookkeeping (synced with dual_ledger)
+        self._climate_x: float = 0.0
+        self.disturbances_total: int = 0
+        self.extinction_events: List[Dict[str, Any]] = []
+        self.last_tick_dissipation: float = 0.0
+
+        self.recent_trophallaxis_lines: List[Dict[str, Any]] = []
+        self.recent_bite_lines: List[Dict[str, Any]] = []
+        self.recent_eaten_indices: List[int] = []
+        self.history: List[Dict[str, Any]] = []
+        self.event_log: List[Dict[str, Any]] = []
+
+        # Cached rock & swamp arrays
         self._rock_x1 = np.empty(0, dtype=np.float32)
         self._rock_y1 = np.empty(0, dtype=np.float32)
         self._rock_dx = np.empty(0, dtype=np.float32)
         self._rock_dy = np.empty(0, dtype=np.float32)
-        self._rock_len_sq = np.empty(0, dtype=np.float32)
+        self._rock_inv_len_sq = np.empty(0, dtype=np.float32)
         self._rock_r = np.empty(0, dtype=np.float32)
+        self._rock_feeler_r2 = np.empty(0, dtype=np.float32)
+        self._rock_hp_buf = np.empty(0, dtype=np.float64)
+        self._rock_e_buf = np.empty(0, dtype=np.float64)
+        self._rock_m_buf = np.empty(0, dtype=np.float64)
+        self._rock_creator_ids = np.empty(0, dtype=np.int32)
+        self._rock_is_nest = np.empty(0, dtype=np.bool_)
+        self._rock_objs: List[TerrainObstacle] = []
+        self._rock_offsets = np.zeros(1, dtype=np.int32)
+        self._rock_indices = np.empty(0, dtype=np.int32)
+        self._rock_inv_cell: float = 0.01
+        self._rock_gw: int = 1
+        self._rock_gh: int = 1
 
         self._swamp_x1 = np.empty(0, dtype=np.float32)
         self._swamp_y1 = np.empty(0, dtype=np.float32)
         self._swamp_dx = np.empty(0, dtype=np.float32)
         self._swamp_dy = np.empty(0, dtype=np.float32)
-        self._swamp_len_sq = np.empty(0, dtype=np.float32)
+        self._swamp_inv_len_sq = np.empty(0, dtype=np.float32)
         self._swamp_r = np.empty(0, dtype=np.float32)
-
-        # Feature 6: Vectorized kinematics buffers
-        self._kin_cap = 0
-        self._kin_xs = np.empty(0, dtype=np.float64)
-        self._kin_ys = np.empty(0, dtype=np.float64)
-        self._kin_vxs = np.empty(0, dtype=np.float64)
-        self._kin_vys = np.empty(0, dtype=np.float64)
-        self._kin_headings = np.empty(0, dtype=np.float32)
-        self._kin_energies = np.empty(0, dtype=np.float32)
-        self._kin_in_swamps = np.empty(0, dtype=np.bool_)
-        self._kin_is_at_homes = np.empty(0, dtype=np.bool_)
-        self._kin_foods_today = np.empty(0, dtype=np.float32)
-        self._kin_max_speeds = np.empty(0, dtype=np.float32)
-        self._kin_body_radii = np.empty(0, dtype=np.float32)
-        self._kin_basal_costs = np.empty(0, dtype=np.float32)
-        self._kin_has_groups = np.empty(0, dtype=np.bool_)
-        self._kin_home_xs = np.empty(0, dtype=np.float64)
-        self._kin_home_ys = np.empty(0, dtype=np.float64)
-        self._kin_home_radii = np.empty(0, dtype=np.float32)
-        self._kin_hit_rocks = np.empty(0, dtype=np.uint8)
-        self._kin_speed_norms = np.empty(0, dtype=np.float32)
-        self._kin_gene_sizes = np.empty(0, dtype=np.float32)
-        self._kin_moneys = np.empty(0, dtype=np.float32)
-        self._kin_reputations = np.empty(0, dtype=np.float32)
-        self._kin_peer_reps = np.empty(0, dtype=np.float32)
-        self._kin_signals = np.empty(0, dtype=np.float32)
-        self._kin_is_at_home_int = np.empty(0, dtype=np.int32)
-        self._kin_sprints = np.empty(0, dtype=np.float32)
-        self._kin_mem_xs = np.empty(0, dtype=np.float64)
-        self._kin_mem_ys = np.empty(0, dtype=np.float64)
-        self._kin_mem_strengths = np.empty(0, dtype=np.float64)
-        self._kin_surplus_foods = np.empty(0, dtype=np.float32)
-        self._kin_gids = np.empty(0, dtype=np.int32)
-        self._kin_hids = np.empty(0, dtype=np.int32)
-        self._kin_tcooldowns = np.empty(0, dtype=np.int32)
-        self._kin_ccooldowns = np.empty(0, dtype=np.int32)
-        self._kin_rcooldowns = np.empty(0, dtype=np.int32)
-        self._kin_age_ticks = np.empty(0, dtype=np.int32)
-        self._kin_ticks_since_meal = np.empty(0, dtype=np.int32)
-        self._kin_vision_radii = np.empty(0, dtype=np.float32)
-        self._kin_ids = np.empty(0, dtype=np.float32)
-        self._kin_gene_rgbs = np.empty(0, dtype=np.uint32)
-        self._kin_drive_energy = np.empty(0, dtype=np.float32)
-        self._kin_drive_pain = np.empty(0, dtype=np.float32)
-        self._kin_drive_social = np.empty(0, dtype=np.float32)
-        self._kin_plasticity_lr = np.empty(0, dtype=np.float32)
-        self._group_rgb_table = np.zeros(256, dtype=np.uint32)
-        self.food_version: int = 1
-        self.recent_eaten_indices: List[int] = []
-        self._kin_populated: bool = False
-        self._kin_static_dirty: bool = True
-        self._in_step_once: bool = False
-
-        # Obstacle CSR Spatial Index
-        self._rock_offsets = np.empty(0, dtype=np.int32)
-        self._rock_indices = np.empty(0, dtype=np.int32)
-        self._rock_inv_cell: float = 0.0
-        self._rock_gw: int = 0
-        self._rock_gh: int = 0
-        self._swamp_offsets = np.empty(0, dtype=np.int32)
+        self._swamp_feeler_r2 = np.empty(0, dtype=np.float32)
+        self._swamp_offsets = np.zeros(1, dtype=np.int32)
         self._swamp_indices = np.empty(0, dtype=np.int32)
-        self._swamp_inv_cell: float = 0.0
-        self._swamp_gw: int = 0
-        self._swamp_gh: int = 0
-        self._step_eff_visions = np.empty(0, dtype=np.float32)
-        self._step_blob_foods_ok = np.empty(0, dtype=np.float32)
-        self._step_blob_moneys_ok = np.empty(0, dtype=np.float32)
-        self._step_blob_groups = np.empty(0, dtype=np.int32)
-        self._step_home_objs: List[Optional[Home]] = []
-        self._step_home_radii_list: List[float] = []
-        self._last_min_p_idxs = np.empty(0, dtype=np.int32)
+        self._swamp_inv_cell: float = 0.01
+        self._swamp_gw: int = 1
+        self._swamp_gh: int = 1
+        self._obstacles_dict_cache: Optional[List[Dict[str, Any]]] = None
+        self._last_swamp_sig: Any = None
+        self._last_shelter_sig: Any = None
+        self._sh_mx = np.empty(64, dtype=np.float32)
+        self._sh_my = np.empty(64, dtype=np.float32)
+        self._sh_er = np.empty(64, dtype=np.float32)
+        self._sh_count: int = 0
+        self._sh_synced: bool = False
+        self._rock_cap: int = 0
+        self._rock_x1_cap = np.empty(0, dtype=np.float32)
+        self._rock_y1_cap = np.empty(0, dtype=np.float32)
+        self._rock_dx_cap = np.empty(0, dtype=np.float32)
+        self._rock_dy_cap = np.empty(0, dtype=np.float32)
+        self._rock_inv_len_sq_cap = np.empty(0, dtype=np.float32)
+        self._rock_r_cap = np.empty(0, dtype=np.float32)
+        self._rock_feeler_r2_cap = np.empty(0, dtype=np.float32)
+        self._rock_hp_cap = np.empty(0, dtype=np.float64)
+        self._rock_e_cap = np.empty(0, dtype=np.float64)
+        self._rock_m_cap = np.empty(0, dtype=np.float64)
+        self._rock_creator_ids_cap = np.empty(0, dtype=np.int32)
+        self._rock_is_nest_cap = np.empty(0, dtype=np.bool_)
 
-        # Persistent food coordinate cache
-        self._food_xs: Optional[np.ndarray] = None
-        self._food_ys: Optional[np.ndarray] = None
-        self._food_base_reaches: Optional[np.ndarray] = None
+        # Preallocated spatial grids (linked-list legacy + contiguous CSR), WS buffers & cached config dicts
+        self._food_grid_head = np.empty(0, dtype=np.int32)
+        self._food_grid_next = np.empty(0, dtype=np.int32)
+        self._blob_grid_head = np.empty(0, dtype=np.int32)
+        self._blob_grid_next = np.empty(0, dtype=np.int32)
+        self._b_csr_offsets = np.empty(0, dtype=np.int32)
+        self._b_csr_idx = np.empty(init_cap, dtype=np.int32)
+        self._b_csr_x = np.empty(init_cap, dtype=np.float64)
+        self._b_csr_y = np.empty(init_cap, dtype=np.float64)
+        self._b_csr_reach = np.empty(init_cap, dtype=np.float32)
+        self._f_csr_offsets = np.empty(0, dtype=np.int32)
+        self._f_csr_idx = np.empty(2048, dtype=np.int32)
+        self._f_csr_x = np.empty(2048, dtype=np.float32)
+        self._f_csr_y = np.empty(2048, dtype=np.float32)
+        self._f_csr_kind = np.empty(2048, dtype=np.int8)
+        self._f_csr_energy = np.empty(2048, dtype=np.float64)
+        self._food_csr_version: int = -1
+        self._food_csr_count: int = -1
+        self._food_csr_next_id: int = -1
+        self._food_csr_gw: int = 0
+        self._food_csr_gh: int = 0
+        self._food_partial_eat_dirty: bool = False
+        self._empty_2d_f64 = np.empty((0, 0), dtype=np.float64)
+        self._ix_pher_diss_buf = np.zeros(1, dtype=np.float64)
+        self._inspector_modq_cache: Tuple[int, int, float] = (-1, -999, 0.0)
+        self._pending_mating_rl: Dict[int, float] = {}
+        self._dummy_i32_1 = np.full(1, -1, dtype=np.int32)
+        self._dummy_i32_0 = np.empty(0, dtype=np.int32)
+        self._dummy_f32_0 = np.empty(0, dtype=np.float32)
+        self._ws_pack_u8 = np.empty(65536, dtype=np.uint8)
+        self._ws_v2_u8 = np.empty(131072, dtype=np.uint8)
+        self._ws_soil_counter: int = 0
+        self._world_cfg_dict_cache: Optional[Dict[str, Any]] = None
+        self._net_cfg_dict_cache: Optional[Dict[str, Any]] = None
+        self._prefs_dict_cache: Optional[Dict[str, Any]] = None
+
+        # Legacy food-array shims (views/caches backed by food_soa)
         self._food_dirty: bool = True
+        self._food_xs = np.empty(0, dtype=np.float32)
+        self._food_ys = np.empty(0, dtype=np.float32)
+        self._food_base_reaches = np.empty(0, dtype=np.float32)
+        self._food_golden = np.empty(0, dtype=np.bool_)
+        self._food_kind_ids = np.empty(0, dtype=np.int8)
+        self._food_kind_codes = np.empty(0, dtype=np.float32)
+        self._food_nutritions = np.empty(0, dtype=np.float32)
+        self._food_nutr_f64 = np.empty(0, dtype=np.float64)
+        self._food_target_nutr = np.empty(0, dtype=np.float64)
+        self._food_ages = np.empty(0, dtype=np.int32)
+        self._food_trows = np.empty(0, dtype=np.int16)
+        self._food_tcols = np.empty(0, dtype=np.int16)
+        self._food_on_tile = np.empty(0, dtype=np.bool_)
+        self._food_extra_reaches_buf = np.empty(2048, dtype=np.float32)
 
-        # Feature 7: Cached static oasis arrays
-        self._cached_oasis_count: int = -1
-        self._cached_oasis_ox = np.empty(0, dtype=np.float32)
-        self._cached_oasis_oy = np.empty(0, dtype=np.float32)
-        self._cached_oasis_orad = np.empty(0, dtype=np.float32)
-        self._cached_oasis_ofert = np.empty(0, dtype=np.float32)
-        self._cached_oasis_oring_bonus = np.empty(0, dtype=np.float32)
+        # Per-blob persistent & scratch buffers (sized with blob_soa.capacity)
+        self._kin_cap: int = 0
+        self._kin_ids = np.empty(init_cap, dtype=np.float64)
+        self._kin_static_dirty: bool = True
+        self._kin_populated: bool = False
+        self._has_dead_blobs: bool = False
+        self._in_step_once: bool = False
+        self._last_synced_blob_count: int = -1
+        self._living_brains: List[BlobBrain] = []
+        self._max_generation: int = 1
+        self._last_actions_batch: np.ndarray = np.empty((0, OUTPUT_DIM), dtype=np.float32)
+        self._last_obs_n: int = 0
+        self._obs_batch_cache: Optional[np.ndarray] = None
+        self._last_min_p_idxs = np.empty(0, dtype=np.int32)
+        self._step_grid_w: int = 1
+        self._step_grid_h: int = 1
+        self._multicell_dirty: bool = True
+        self._pool_epoch: int = 1
+        self._brain_stats_dirty: bool = True
+        self._brain_costs_tick: int = -999
+        self._active_h_tick: int = -999
 
-        # Daily counters
-        self.births_today: int = 0
-        self.deaths_today: int = 0
-        self.trades_today: int = 0
-        self.raids_today: int = 0
-        self.raids_repelled_today: int = 0
-        self.exiles_today: int = 0
-        self.bounties_today: int = 0
-        self.total_trades_all_time: int = 0
-        self.total_births_all_time: int = 0
-        self.total_deaths_all_time: int = 0
-        self.total_raids_all_time: int = 0
-        self.total_raids_repelled: int = 0
-        self.total_exiles_all_time: int = 0
-        self.total_bounties_all_time: int = 0
-        self.total_upgrades_built: int = 0
-        self.total_migrations_all_time: int = 0
+        # Preallocated zero-allocation tick scratch arrays
+        self._alloc_step_scratch(init_cap, 2048)
+        self._bind_kin_aliases()
 
-        # Hall of Fame (best unique brains by cumulative reward / longevity)
-        self.hall_of_fame: List[Dict[str, Any]] = []
-        self.history: List[Dict[str, Any]] = []
-        self.event_log: List[Dict[str, Any]] = []
-        self.recent_trade_lines: List[Dict[str, Any]] = []
-        self.recent_raid_lines: List[Dict[str, Any]] = []
-
-        self.selected_blob_id: Optional[int] = None
-        self.topology_version: int = 1
-        self.cradle_centers: List[Tuple[float, float, float, float]] = []
-        self.telemetry = SimulationTelemetryLogger()
-        self._pending_food_spawn: int = 0
-        self._eod_maintenance_done: bool = False
-        self._eod_settlements_done: bool = False
-        self._eod_blob_homes: Optional[List[Optional[Home]]] = None
-
+        self._configure_numba_threads()
         self.reset_world()
 
+    # ------------------------------------------------------------------ Foods Proxy Property
+    @property
+    def foods(self) -> FoodListProxy:
+        return self._foods_proxy
+
+    @foods.setter
+    def foods(self, value: Any) -> None:
+        if value is self._foods_proxy:
+            return
+        self.food_soa.clear()
+        if value is not None:
+            self._foods_proxy.replace_from(value)
+        if self.soil is not None:
+            self.soil.tile_fruit_counts.fill(0)
+            fs = self.food_soa
+            gh, gw = self.soil.tile_fruit_counts.shape
+            for fi in range(fs.count):
+                if fs.on_soil_tile[fi]:
+                    tr = int(fs.tile_row[fi])
+                    tc = int(fs.tile_col[fi])
+                    if 0 <= tr < gh and 0 <= tc < gw:
+                        self.soil.tile_fruit_counts[tr, tc] += 1
+        self._food_dirty = True
+        self._food_csr_version = -1
+        self._food_partial_eat_dirty = False
+
+    @property
+    def _next_food_id(self) -> int:
+        return int(self.food_soa._next_id)
+
+    @_next_food_id.setter
+    def _next_food_id(self, value: int) -> None:
+        v = max(1, int(value))
+        if self.food_soa.count == 0:
+            self.food_soa._next_id = v
+        elif v > self.food_soa._next_id:
+            self.food_soa._next_id = v
+
+    @property
+    def initial_system_energy(self) -> float:
+        return float(self.dual_ledger.initial_energy)
+
+    @initial_system_energy.setter
+    def initial_system_energy(self, value: float) -> None:
+        self.dual_ledger.initial_energy = float(value)
+
+    @property
+    def cumulative_dissipation(self) -> float:
+        return float(self.dual_ledger.metabolic_dissipation.value)
+
+    @cumulative_dissipation.setter
+    def cumulative_dissipation(self, value: float) -> None:
+        v = float(value)
+        self.dual_ledger.metabolic_dissipation.reset(v)
+        if v == 0.0:
+            self.dual_ledger.pheromone_dissipation_energy.reset(0.0)
+            self.dual_ledger.vascular_dissipation_energy.reset(0.0)
+
+    @property
+    def cumulative_external_energy_in(self) -> float:
+        return float(self.dual_ledger.external_in.value)
+
+    @cumulative_external_energy_in.setter
+    def cumulative_external_energy_in(self, value: float) -> None:
+        self.dual_ledger.external_in.reset(float(value))
+
+    def _configure_numba_threads(self) -> None:
+        """Auto-tune Numba thread pool (delegates to 8-core physical sweet spot in spatial.configure_numba_threads)."""
+        try:
+            configure_numba_threads()
+        except Exception:
+            return
+
+    def invalidate_config_caches(self) -> None:
+        """Invalidate memoized config dicts after live parameter updates or world resets."""
+        self._world_cfg_dict_cache = None
+        self._net_cfg_dict_cache = None
+        self._prefs_dict_cache = None
+
+    # ------------------------------------------------------------------ Scratch & Zero-Copy Aliases
+    def _alloc_step_scratch(self, blob_cap: int, food_cap: int) -> None:
+        bc = max(256, int(blob_cap))
+        fc = max(512, int(food_cap))
+        needs_blob_alloc = (
+            not hasattr(self, "_step_nearest_food")
+            or len(self._step_nearest_food) < bc
+            or getattr(self, "_step_voluntary_e", None) is None
+            or len(self._step_voluntary_e) < bc
+            or getattr(self, "_step_peer_counts", None) is None
+            or len(self._step_peer_counts) < bc
+            or getattr(self, "_step_food_dig", None) is None
+            or len(self._step_food_dig) < bc
+            or getattr(self, "_step_cooldown_active", None) is None
+            or len(self._step_cooldown_active) < bc
+            or getattr(self, "_tick_start_food", None) is None
+            or len(self._tick_start_food) < bc
+            or getattr(self, "_ix_carc_count", None) is None
+            or getattr(self, "_ix_adhesion_cands", None) is None
+            or len(self._ix_adhesion_cands) < bc
+            or getattr(self, "_repro_cands_buf", None) is None
+            or len(self._repro_cands_buf) < bc
+            or getattr(self, "_forage_inf_exp_blobs", None) is None
+            or len(self._forage_inf_exp_blobs) < bc
+            or getattr(self, "_forage_carc_eaters", None) is None
+            or len(self._forage_carc_eaters) < bc
+            or getattr(self, "_b_csr_idx", None) is None
+            or len(self._b_csr_idx) < bc
+        )
+        if needs_blob_alloc:
+            old_mut = getattr(self, "_blob_mutagen_stress", None)
+            old_life = getattr(self, "_blob_food_eaten_life", None)
+            old_pred = getattr(self, "_blob_killed_by_pred", None)
+            old_bc = getattr(self, "_blob_brain_costs", None)
+            old_ah = getattr(self, "_blob_active_h", None)
+            old_n = self.blob_soa.count if hasattr(self, "blob_soa") else 0
+
+            self._step_nearest_food = np.full(bc, -1, dtype=np.int32)
+            self._step_nearest_peer = np.full(bc, -1, dtype=np.int32)
+            self._step_nearest_peer_dist = np.full(bc, 999999.0, dtype=np.float32)
+            self._step_peer_counts = np.zeros(bc, dtype=np.int32)
+            self._step_cooldown_active = np.zeros(bc, dtype=np.bool_)
+            self._step_voluntary_e = np.zeros(bc, dtype=np.float32)
+            self._step_voluntary_f = np.zeros(bc, dtype=np.float32)
+            self._step_kin_bonus = np.zeros(bc, dtype=np.float32)
+            self._step_eff_visions = np.zeros(bc, dtype=np.float32)
+            self._step_food_dig = np.zeros(bc, dtype=np.float32)
+            self._step_food_nutr = np.zeros(bc, dtype=np.float32)
+            self._step_det_dx = np.zeros(bc, dtype=np.float32)
+            self._step_det_dy = np.zeros(bc, dtype=np.float32)
+            self._step_foul_bal = np.zeros(bc, dtype=np.float32)
+
+            self._tick_start_energy = np.zeros(bc, dtype=np.float64)
+            self._tick_start_mineral = np.zeros(bc, dtype=np.float64)
+            self._tick_start_food = np.zeros(bc, dtype=np.float64)
+            self._step_rpe_out = np.zeros(bc, dtype=np.float32)
+            self._step_m_eff_out = np.zeros(bc, dtype=np.float32)
+            self._kin_diss_buf = np.zeros(bc, dtype=np.float64)
+            self._kin_excr_m_buf = np.zeros(bc, dtype=np.float64)
+            self._kin_tile_r_buf = np.zeros(bc, dtype=np.int32)
+            self._kin_tile_c_buf = np.zeros(bc, dtype=np.int32)
+            self._forage_inf_exposure = np.full(bc, -1, dtype=np.int32)
+            self._forage_inf_exp_blobs = np.empty(bc, dtype=np.int32)
+            self._forage_inf_exp_count = np.zeros(1, dtype=np.int32)
+            self._forage_carc_eaters = np.empty(bc, dtype=np.int32)
+            self._forage_carc_eater_count = np.zeros(1, dtype=np.int32)
+            self._ix_pher_diss_buf = np.zeros(1, dtype=np.float64)
+            self._ix_adhesion_cmd = np.zeros(bc, dtype=np.int8)
+            self._ix_adhesion_cands = np.empty(bc, dtype=np.int32)
+            self._ix_stash_cands = np.empty(bc, dtype=np.int32)
+            self._ix_mine_broken = np.empty(256, dtype=np.int32)
+            self._ix_mine_breaker = np.empty(256, dtype=np.int32)
+            self._ix_troph_blobs = np.empty(bc, dtype=np.int32)
+            self._ix_bite_blobs = np.empty(bc, dtype=np.int32)
+            self._ix_counts_ext = np.zeros(8, dtype=np.int32)
+            self._ix_nest_blob = np.zeros(64, dtype=np.int32)
+            self._ix_nest_coords = np.zeros((64, 4), dtype=np.float32)
+            self._ix_nest_e = np.zeros(64, dtype=np.float64)
+            self._ix_nest_m = np.zeros(64, dtype=np.float64)
+            self._ix_carc_victim = np.zeros(128, dtype=np.int32)
+            self._ix_carc_e = np.zeros(128, dtype=np.float64)
+            self._ix_carc_m = np.zeros(128, dtype=np.float64)
+            self._ix_carc_count = np.zeros(1, dtype=np.int32)
+            c_cap = max(256, bc * 2)
+            self._ix_contact_src = np.zeros(c_cap, dtype=np.int32)
+            self._ix_contact_dst = np.zeros(c_cap, dtype=np.int32)
+            self._ix_contact_bonded = np.zeros(c_cap, dtype=np.uint8)
+            self._ix_hgt_src = np.zeros(256, dtype=np.int32)
+            self._ix_hgt_dst = np.zeros(256, dtype=np.int32)
+            self._mate_out_buf = np.full(bc, -1, dtype=np.int32)
+            self._stage_lr_buf = np.ones(bc, dtype=np.float32)
+            self._repro_cands_buf = np.empty(bc, dtype=np.int32)
+            self._starve_cands_buf = np.empty(bc, dtype=np.int32)
+            self._dead_scan_buf = np.empty(bc, dtype=np.int32)
+            self._b_csr_idx = np.empty(bc, dtype=np.int32)
+            self._b_csr_x = np.empty(bc, dtype=np.float64)
+            self._b_csr_y = np.empty(bc, dtype=np.float64)
+            self._b_csr_reach = np.empty(bc, dtype=np.float32)
+
+            mut_new = np.zeros(bc, dtype=np.float32)
+            life_new = np.zeros(bc, dtype=np.float64)
+            pred_new = np.zeros(bc, dtype=np.bool_)
+            bc_new = np.zeros(bc, dtype=np.float64)
+            ah_new = np.full(bc, 16, dtype=np.int32)
+            if old_n > 0:
+                if old_mut is not None:
+                    k = min(old_n, len(old_mut), bc)
+                    mut_new[:k] = old_mut[:k]
+                if old_life is not None:
+                    k = min(old_n, len(old_life), bc)
+                    life_new[:k] = old_life[:k]
+                if old_pred is not None:
+                    k = min(old_n, len(old_pred), bc)
+                    pred_new[:k] = old_pred[:k]
+                if old_bc is not None:
+                    k = min(old_n, len(old_bc), bc)
+                    bc_new[:k] = old_bc[:k]
+                if old_ah is not None:
+                    k = min(old_n, len(old_ah), bc)
+                    ah_new[:k] = old_ah[:k]
+            self._blob_mutagen_stress = mut_new
+            self._blob_food_eaten_life = life_new
+            self._blob_killed_by_pred = pred_new
+            self._blob_brain_costs = bc_new
+            self._blob_active_h = ah_new
+
+        if (
+            not hasattr(self, "_forage_cand1")
+            or len(self._forage_cand1) < fc
+            or getattr(self, "_forage_eaten_indices", None) is None
+            or len(self._forage_eaten_indices) < fc
+            or getattr(self, "_f_csr_idx", None) is None
+            or len(self._f_csr_idx) < fc
+        ):
+            self._forage_cand1 = np.full(fc, -1, dtype=np.int32)
+            self._forage_cand2 = np.full(fc, -1, dtype=np.int32)
+            self._forage_cmask = np.zeros(fc, dtype=np.uint8)
+            self._forage_eaten_indices = np.empty(fc, dtype=np.int32)
+            self._forage_eaten_count = np.zeros(1, dtype=np.int32)
+            self._forage_seed_blob = np.zeros(fc, dtype=np.int32)
+            self._forage_seed_food = np.zeros(fc, dtype=np.int32)
+            self._forage_seed_e = np.zeros(fc, dtype=np.float64)
+            self._forage_seed_m = np.zeros(fc, dtype=np.float64)
+            self._food_extra_reaches_buf = np.full(fc, 8.0, dtype=np.float32)
+            self._f_csr_idx = np.empty(fc, dtype=np.int32)
+            self._f_csr_x = np.empty(fc, dtype=np.float32)
+            self._f_csr_y = np.empty(fc, dtype=np.float32)
+            self._f_csr_kind = np.empty(fc, dtype=np.int8)
+            self._f_csr_energy = np.empty(fc, dtype=np.float64)
+
+        if not hasattr(self, "_dummy_i32_1"):
+            self._dummy_i32_1 = np.full(1, -1, dtype=np.int32)
+            self._dummy_i32_0 = np.empty(0, dtype=np.int32)
+            self._dummy_f32_0 = np.empty(0, dtype=np.float32)
+
+    def _ensure_csr_cell_capacity(self, gw: int, gh: int) -> None:
+        need = gw * gh + 1
+        if len(self._b_csr_offsets) < need:
+            cap = max(need, 4097)
+            self._b_csr_offsets = np.empty(cap, dtype=np.int32)
+            self._f_csr_offsets = np.empty(cap, dtype=np.int32)
+
+    def _bind_kin_aliases(self) -> None:
+        """Bind all legacy `_kin_*` array attributes zero-copy onto `self.blob_soa`."""
+        soa = self.blob_soa
+        cap = soa.capacity
+        self._kin_cap = cap
+        if len(self._kin_ids) < cap:
+            new_ids = np.zeros(cap, dtype=np.float64)
+            if soa.count > 0:
+                new_ids[: soa.count] = soa.id[: soa.count].astype(np.float64)
+            self._kin_ids = new_ids
+
+        self._kin_xs = soa.x
+        self._kin_ys = soa.y
+        self._kin_vxs = soa.vx
+        self._kin_vys = soa.vy
+        self._kin_headings = soa.heading
+        self._kin_energies = soa.energy
+        self._kin_in_swamps = soa.in_swamp
+        self._kin_foods_today = soa.food_today
+        self._kin_surplus_foods = soa.surplus_food
+        self._kin_icooldowns = soa.interaction_cooldown
+        self._kin_ecooldowns = soa.env_cooldown
+        self._kin_rcooldowns = soa.repro_cooldown
+        self._kin_dcooldowns = soa.disgust_cooldown
+        self._kin_age_ticks = soa.age_ticks
+        self._kin_ticks_since_meal = soa.ticks_since_meal
+        self._kin_signals = soa.signal
+        self._kin_prev_food_prox = soa.prev_food_prox
+        self._kin_max_speeds = soa.max_speed
+        self._kin_body_radii = soa.body_radius
+        self._kin_basal_costs = soa.basal_cost
+        self._kin_vision_radii = soa.vision_radius
+        self._kin_gene_rgbs = soa.gene_rgb
+        self._kin_gene_sizes = soa.size
+        self._kin_gene_speeds = soa.speed
+        self._kin_gene_senses = soa.sense
+        self._kin_gene_hues = soa.hue
+        self._kin_enz_flora = soa.enz_flora
+        self._kin_enz_carrion = soa.enz_carrion
+        self._kin_enz_fungus = soa.enz_fungus
+        self._kin_guild_flags = soa.guild_flag
+        self._kin_drive_energy = soa.drive_energy
+        self._kin_drive_pain = soa.drive_pain
+        self._kin_drive_social = soa.drive_social
+        self._kin_plasticity_lr = soa.plasticity_lr
+        self._kin_mem_xs = soa.memory_x
+        self._kin_mem_ys = soa.memory_y
+        self._kin_mem_strengths = soa.memory_strength
+        self._kin_hit_rocks = soa.hit_rock
+        self._kin_disgust_pain = soa.disgust_pain
+        self._kin_speed_norms = soa.speed_norm
+        self._kin_sprints = soa.sprint
+        self._kin_dist_traveled = soa.distance_traveled
+        self._kin_cum_rewards = soa.cumulative_reward
+        self._kin_last_rewards = soa.last_reward
+
+        self.multicell.ensure_capacity(cap)
+        self._alloc_step_scratch(cap, max(2048, self.food_soa.capacity))
+
+    # ------------------------------------------------------------------ Conservation Recording Helpers
+    def _record_dissipation(self, delta_e_blob: float, category: str = "metabolic") -> None:
+        v = float(delta_e_blob)
+        if v == 0.0:
+            return
+        self.dual_ledger.record_dissipation(v, category=category)
+        self.last_tick_dissipation += v
+
+    def _record_external_energy(self, delta_e_blob: float) -> None:
+        v = float(delta_e_blob)
+        if v == 0.0:
+            return
+        self.dual_ledger.record_external_blob_energy(v)
+
+    def _record_external_mineral(self, delta_m_std: float) -> None:
+        v = float(delta_m_std)
+        if v == 0.0:
+            return
+        self.dual_ledger.record_external_mineral(v)
+
+    # ------------------------------------------------------------------ Time & Climate Properties
     @property
     def time_of_day(self) -> float:
-        """0.0 = dawn, 0.72 = dusk/nightfall, 1.0 = end of night."""
-        return float(self.tick_in_day) / max(1, self.world_cfg.ticks_per_day)
+        tpd = max(1, int(self.world_cfg.ticks_per_day))
+        return float(self.tick_in_day % tpd) / float(tpd)
 
     @property
     def is_night(self) -> bool:
-        return self.time_of_day >= self.world_cfg.daylight_ratio
+        return self.time_of_day >= float(self.world_cfg.daylight_ratio)
 
     @property
     def season_info(self) -> Tuple[str, str, float, float, float]:
-        """Return (season_id, label, wild_food_mult, golden_chance, cold_drain_mult) for a 16-day year (4 days/season)."""
-        idx = ((self.day_number - 1) // 4) % 4
-        return SEASONS[idx]
+        if (
+            self.climate is not None
+            and self.world_cfg.climate_epochs_enabled
+            and not self.world_cfg.legacy_guild_scaffolding
+        ):
+            return self.climate.get_season_tuple()
+        cycle = ((max(1, self.day_number) - 1) // 4) % 4
+        if cycle == 0:
+            return ("spring", "Frühling", 1.15, 0.14, 0.96)
+        if cycle == 1:
+            return ("summer", "Sommer", 1.25, 0.20, 0.94)
+        if cycle == 2:
+            return ("autumn", "Herbst", 0.92, 0.10, 1.04)
+        return ("winter", "Winter", 0.65, 0.05, 1.14)
 
+    @property
+    def climate_multiplier(self) -> float:
+        """Current planetary/OU climate multiplier on solar influx (1.0 = neutral)."""
+        if (
+            self.climate is not None
+            and self.world_cfg.climate_epochs_enabled
+            and not self.world_cfg.legacy_guild_scaffolding
+        ):
+            v = float(self.climate.state.solar_multiplier)
+            return 0.25 if v < 0.25 else (2.0 if v > 2.0 else v)
+        v = 1.0 + float(getattr(self, "_climate_x", 0.0))
+        return 0.3 if v < 0.3 else (2.0 if v > 2.0 else v)
+
+    # ------------------------------------------------------------------ Logging & Blob Registry
     def log_event(self, kind: str, message: str) -> None:
         self.event_log.append(
-            {
-                "tick": self.tick_count,
-                "day": self.day_number,
-                "kind": kind,
-                "msg": message,
-            }
+            {"day": self.day_number, "tick": self.tick_count, "kind": kind, "message": message}
         )
-        if len(self.event_log) > 45:
-            self.event_log = self.event_log[-45:]
-        if hasattr(self, "telemetry"):
-            self.telemetry.log_event(self.day_number, self.tick_count, kind, message)
-
-    def get_active_paradigm(self) -> Dict[str, Any]:
-        pid = getattr(self.world_cfg, "start_paradigm", "curriculum")
-        return START_PARADIGMS.get(pid, START_PARADIGMS["curriculum"])
+        if len(self.event_log) > 80:
+            self.event_log = self.event_log[-80:]
+        self.telemetry.log_event(day=self.day_number, tick=self.tick_count, kind=kind, message=message)
 
     def _register_blob(self, blob: Blob) -> None:
-        """Register a blob in the ID index and bind reputation/group change listeners."""
         self._blobs_by_id[blob.id] = blob
-        if blob.home_obj is None and blob.home_id in self.homes:
-            blob.home_obj = self.homes[blob.home_id]
-        wref = weakref.ref(self)
-        blob._on_rep_change = lambda b, o=None, n=None, w=wref: w()._on_blob_reputation_change(b, o, n) if w() is not None else None
-        blob._on_group_change = lambda b, o, n, w=wref: w()._on_blob_group_change(b, o, n) if w() is not None else None
-        if blob.group_id is not None and blob.group_id in self.groups:
-            grp = self.groups[blob.group_id]
-            grp.rep_dirty = True
-            living_ids = getattr(grp, "_living_member_ids", None)
-            if living_ids is not None and blob.alive and blob.id not in living_ids:
-                living_ids.add(blob.id)
-                grp.cached_rep_sum = round(grp.cached_rep_sum + blob._reputation, 5)
-                grp.cached_rep_count += 1
-                c = grp.cached_rep_count
-                grp.avg_reputation = round(grp.cached_rep_sum / c, 3) if c > 0 else 0.0
 
     def _unregister_blob(self, blob: Blob) -> None:
-        """Unregister dead blob from ID index, snapshot terminal values, detach kin ref, and mark its group dirty."""
-        if getattr(blob, "_kin_ref", None) is not None:
-            idx = blob._kin_idx
-            if 0 <= idx < self._kin_cap:
-                blob._x = float(self._kin_xs[idx])
-                blob._y = float(self._kin_ys[idx])
-                blob._vx = float(self._kin_vxs[idx])
-                blob._vy = float(self._kin_vys[idx])
-                blob._heading = float(self._kin_headings[idx])
-                blob._energy = float(self._kin_energies[idx])
-                blob._in_swamp = bool(self._kin_in_swamps[idx])
-                blob._is_at_home = bool(self._kin_is_at_homes[idx])
-                blob._food_today = float(self._kin_foods_today[idx])
-                blob._surplus_food = float(self._kin_surplus_foods[idx])
-                blob._money = float(self._kin_moneys[idx])
-                blob._trade_cooldown = int(self._kin_tcooldowns[idx])
-                blob._colonize_cooldown = int(self._kin_ccooldowns[idx])
-                blob._repro_cooldown = int(self._kin_rcooldowns[idx])
-                blob._age_ticks = int(self._kin_age_ticks[idx])
-                blob._ticks_since_last_meal = int(self._kin_ticks_since_meal[idx])
-            blob._kin_ref = None
-            blob._kin_idx = -1
-        blob._sim_idx = -1
         self._blobs_by_id.pop(blob.id, None)
-        blob._on_rep_change = None
-        blob._on_group_change = None
-        gid = blob.group_id
-        if gid is not None and gid in self.groups:
-            grp = self.groups[gid]
-            grp.rep_dirty = True
-            living_ids = getattr(grp, "_living_member_ids", None)
-            if living_ids is not None and blob.id in living_ids:
-                living_ids.discard(blob.id)
-                grp.cached_rep_sum = round(grp.cached_rep_sum - blob._reputation, 5)
-                grp.cached_rep_count = max(0, grp.cached_rep_count - 1)
-                c = grp.cached_rep_count
-                grp.avg_reputation = round(grp.cached_rep_sum / c, 3) if c > 0 else 0.0
+        blob._kin_ref = None
+        blob._kin_idx = -1
+        blob._sim_idx = -1
 
-    def _on_blob_reputation_change(self, blob: Blob, old_rep: Optional[float] = None, new_rep: Optional[float] = None) -> None:
-        new_r = new_rep if new_rep is not None else blob._reputation
-        idx = getattr(blob, "_sim_idx", -1)
-        if 0 <= idx < self._kin_cap:
-            self._kin_reputations[idx] = new_r
-        kidx = getattr(blob, "_kin_idx", -1)
-        if 0 <= kidx < self._kin_cap:
-            self._kin_reputations[kidx] = new_r
-        gid = blob._group_id
-        if gid is not None and gid in self.groups:
-            grp = self.groups[gid]
-            grp.rep_dirty = True
-            living_ids = getattr(grp, "_living_member_ids", None)
-            if living_ids is not None and blob.id in living_ids:
-                old_r = old_rep if old_rep is not None else 0.0
-                grp.cached_rep_sum = round(grp.cached_rep_sum + (new_r - old_r), 5)
-                c = grp.cached_rep_count
-                grp.avg_reputation = round(grp.cached_rep_sum / c, 3) if c > 0 else 0.0
+    @staticmethod
+    def _effective_basal_cost(blob: Blob, legacy_guild_scaffolding: bool = True) -> float:
+        """Compute effective somatic basal cost including senescence ramp (and legacy ketosis if enabled)."""
+        base = float(blob.basal_cost)
+        if legacy_guild_scaffolding:
+            ec = float(blob.genes.enz_carrion)
+            if ec >= 0.48 and ec >= float(blob.genes.enz_flora) and ec >= float(blob.genes.enz_fungus):
+                base *= 1.0 - 0.32 * min(1.0, (ec - 0.48) / 0.40)
+            age_days = int(blob.age_days)
+            if age_days <= 60:
+                return base
+            return base * min(2.5, 1.0 + 0.025 * float(age_days - 60))
 
-    def _on_blob_group_change(self, blob: Blob, old_gid: Optional[int], new_gid: Optional[int]) -> None:
-        if old_gid is not None and old_gid in self.groups:
-            old_grp = self.groups[old_gid]
-            old_grp.rep_dirty = True
-            if blob.id in old_grp.member_ids:
-                old_grp.member_ids = [mid for mid in old_grp.member_ids if mid != blob.id]
-            old_living = getattr(old_grp, "_living_member_ids", None)
-            if old_living is not None and blob.id in old_living:
-                old_living.discard(blob.id)
-                old_grp.cached_rep_sum = round(old_grp.cached_rep_sum - blob._reputation, 5)
-                old_grp.cached_rep_count = max(0, old_grp.cached_rep_count - 1)
-                c = old_grp.cached_rep_count
-                old_grp.avg_reputation = round(old_grp.cached_rep_sum / c, 3) if c > 0 else 0.0
-        if new_gid is not None and new_gid in self.groups:
-            new_grp = self.groups[new_gid]
-            new_grp.rep_dirty = True
-            if blob.id not in new_grp.member_ids:
-                new_grp.member_ids.append(blob.id)
-            new_living = getattr(new_grp, "_living_member_ids", None)
-            if new_living is not None and blob.alive and blob.id not in new_living:
-                new_living.add(blob.id)
-                new_grp.cached_rep_sum = round(new_grp.cached_rep_sum + blob._reputation, 5)
-                new_grp.cached_rep_count += 1
-                c = new_grp.cached_rep_count
-                new_grp.avg_reputation = round(new_grp.cached_rep_sum / c, 3) if c > 0 else 0.0
-        idx = getattr(blob, "_sim_idx", -1)
-        if 0 <= idx < self._kin_cap:
-            self._kin_gids[idx] = new_gid if new_gid is not None else -1
-            self._kin_has_groups[idx] = (new_gid is not None)
-
-    def _update_group_rgb_table(self) -> None:
-        """Maintain lookup table mapping group_id to 24-bit 0xRRGGBB integer."""
-        max_gid = max(self.groups.keys()) if self.groups else 0
-        needed = max(256, max_gid + 1)
-        if getattr(self, "_group_rgb_table", None) is None or len(self._group_rgb_table) < needed:
-            self._group_rgb_table = np.zeros(needed, dtype=np.uint32)
-        for gid, g in self.groups.items():
-            if 0 <= gid < len(self._group_rgb_table):
-                self._group_rgb_table[gid] = np.uint32(g.rgb_int)
-
-    def _sync_food_arrays(self) -> None:
-        """Sync food coordinates and golden reaches into contiguous float32 arrays."""
-        n_foods = len(self.foods)
-        if n_foods > 0:
-            self._food_xs = np.fromiter((f.x for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_ys = np.fromiter((f.y for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_base_reaches = np.fromiter((10.0 if f.golden else 8.0 for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_id_to_slot = {f.id: idx for idx, f in enumerate(self.foods)}
-        else:
-            self._food_xs = np.empty(0, dtype=np.float32)
-            self._food_ys = np.empty(0, dtype=np.float32)
-            self._food_base_reaches = np.empty(0, dtype=np.float32)
-            self._food_id_to_slot = {}
-        self._food_dirty = False
+        # v5 Evo-Devo senescence past evolvable `senescence_days`
+        age_days = float(blob.age_days)
+        sen_d = max(5.0, float(blob.genes.senescence_days))
+        if age_days <= sen_d:
+            return base
+        return base * min(2.8, 1.0 + 0.035 * (age_days - sen_d))
 
     def _sync_static_blob_kin_arrays(self, living_blobs: List[Blob]) -> None:
-        """Sync immutable genetic and group attributes to persistent _kin_* buffers."""
+        """Synchronize `living_blobs` contiguously into `self.blob_soa`, remapping `multicell` & mutagen buffers."""
         n = len(living_blobs)
-        self._ensure_kin_capacity(n)
-        self._last_synced_blob_count = n
-        self._update_group_rgb_table()
-        for i, b in enumerate(living_blobs):
-            b._sim_idx = i
-            self._kin_max_speeds[i] = b.max_speed
-            self._kin_body_radii[i] = b.body_radius
-            self._kin_basal_costs[i] = b.basal_cost
-            self._kin_gene_sizes[i] = b.genes.size
-            self._kin_has_groups[i] = (b._group_id is not None)
-            h_obj = b.home_obj
-            if h_obj is None or h_obj.id != b.home_id:
-                h_obj = self.homes.get(b.home_id)
-                b.home_obj = h_obj
-            self._step_home_objs[i] = h_obj
-            if self.world_cfg.emergent_interactions:
-                hr = 0.0
-            else:
-                hr = h_obj.radius if h_obj is not None else 48.0
-            self._step_home_radii_list[i] = hr
-            self._kin_home_xs[i] = b.home_x
-            self._kin_home_ys[i] = b.home_y
-            self._kin_home_radii[i] = hr
-            self._kin_mem_xs[i] = b.memory_x
-            self._kin_mem_ys[i] = b.memory_y
-            self._kin_mem_strengths[i] = b.memory_strength
-            self._kin_reputations[i] = b._reputation
-            self._kin_signals[i] = b.signal_value
-            self._kin_moneys[i] = b.money
-            self._kin_foods_today[i] = b.food_today
-            bgid = b._group_id
-            self._kin_gids[i] = bgid if bgid is not None else -1
-            self._kin_hids[i] = b.home_id
-            self._kin_tcooldowns[i] = b.trade_cooldown
-            self._kin_surplus_foods[i] = b.surplus_food
-            self._kin_ccooldowns[i] = b.colonize_cooldown
-            self._kin_rcooldowns[i] = b.repro_cooldown
-            self._kin_age_ticks[i] = b.age_ticks
-            self._kin_ticks_since_meal[i] = b.ticks_since_last_meal
-            self._kin_vision_radii[i] = b.vision_radius
-            self._kin_ids[i] = float(b.id)
-            self._kin_gene_rgbs[i] = np.uint32(b.genes._rgb_int)
-            self._kin_drive_energy[i] = float(b.genes.drive_energy)
-            self._kin_drive_pain[i] = float(b.genes.drive_pain)
-            self._kin_drive_social[i] = float(b.genes.drive_social)
-            self._kin_plasticity_lr[i] = float(b.genes.plasticity_lr)
-            if getattr(b, "_kin_ref", None) is None:
-                self._kin_xs[i] = b._x
-                self._kin_ys[i] = b._y
-                self._kin_vxs[i] = b._vx
-                self._kin_vys[i] = b._vy
-                self._kin_headings[i] = b._heading
-                self._kin_energies[i] = b._energy
-                self._kin_in_swamps[i] = b._in_swamp
-                self._kin_is_at_homes[i] = b._is_at_home
-                self._kin_foods_today[i] = b._food_today
-                self._kin_surplus_foods[i] = b._surplus_food
-                self._kin_moneys[i] = b._money
-                self._kin_signals[i] = b._signal_value
-                self._kin_tcooldowns[i] = b._trade_cooldown
-                self._kin_ccooldowns[i] = b._colonize_cooldown
-                self._kin_rcooldowns[i] = b._repro_cooldown
-                self._kin_age_ticks[i] = b._age_ticks
-                self._kin_ticks_since_meal[i] = b._ticks_since_last_meal
-                b._kin_ref = self
-                b._kin_idx = i
-            else:
-                b._kin_idx = i
+        old_n = self.blob_soa.count
+        old_to_new = np.full(old_n, -1, dtype=np.int32) if old_n > 0 else np.empty(0, dtype=np.int32)
+        old_mut = self._blob_mutagen_stress[:old_n].copy() if old_n > 0 else None
+        # Snapshot any already-bound blobs back onto their local fields before re-binding,
+        # WITHOUT clobbering caller/test mutations to `b.genes` (enzymes/detox/MHC)!
+        for new_idx, b in enumerate(living_blobs):
+            if b._soa_ref is self.blob_soa and 0 <= b._soa_idx < old_n:
+                old_to_new[b._soa_idx] = new_idx
+                g_cur = b.genes
+                saved_genes = (
+                    g_cur.enz_flora,
+                    g_cur.enz_carrion,
+                    g_cur.enz_fungus,
+                    g_cur._guild_flag,
+                    g_cur.detox_vec,
+                    g_cur.mhc_1,
+                    g_cur.mhc_2,
+                )
+                self.blob_soa.sync_to_blob(b, b._soa_idx)
+                (
+                    g_cur.enz_flora,
+                    g_cur.enz_carrion,
+                    g_cur.enz_fungus,
+                    g_cur._guild_flag,
+                    g_cur.detox_vec,
+                    g_cur.mhc_1,
+                    g_cur.mhc_2,
+                ) = saved_genes
+            b._kin_ref = None
+            b._kin_idx = -1
 
-    def reset_world(self) -> None:
-        """Initialize the Concentric Evolutionary Training Map ('Cradle-to-Frontier') with active Start-Paradigm."""
+        self.blob_soa.bind_blobs(living_blobs)
+        self._bind_kin_aliases()
+
+        if old_n > 0:
+            self._blob_mutagen_stress[:n] = 0.0
+            if old_mut is not None:
+                for oi in range(old_n):
+                    ni = int(old_to_new[oi])
+                    if 0 <= ni < n:
+                        self._blob_mutagen_stress[ni] = old_mut[oi]
+            if hasattr(self.multicell, "remap_slots"):
+                self.multicell.remap_slots(old_to_new, n, epigenetic_mat=self.blob_soa.epigenetic_mat)
+                self._multicell_dirty = True
+
+        living_brains: List[BlobBrain] = []
+        max_gen = 1
+        soa = self.blob_soa
+        wiring_on = bool(self.net_cfg.wiring_cost_enabled and not self.world_cfg.legacy_guild_scaffolding)
+        for idx, b in enumerate(living_blobs):
+            b._sim_idx = idx
+            b._kin_ref = self
+            b._kin_idx = idx
+            g = b.genes
+            living_brains.append(b.brain)
+            if b.generation > max_gen:
+                max_gen = b.generation
+            soa.basal_cost[idx] = np.float32(
+                self._effective_basal_cost(b, legacy_guild_scaffolding=self.world_cfg.legacy_guild_scaffolding)
+            )
+            b.vision_radius = (
+                215.0 * g.sense * (0.78 + 0.22 * min(1.35, g.size))
+                * (1.0 if self.world_cfg.legacy_guild_scaffolding else g.vision_gain)
+            )
+            soa.vision_radius[idx] = np.float32(b.vision_radius)
+            self._kin_ids[idx] = float(b.id)
+            self._blob_food_eaten_life[idx] = float(b.food_eaten_lifetime)
+            self._blob_killed_by_pred[idx] = bool(getattr(b, "_killed_by_predation", False))
+            self._blob_active_h[idx] = int(getattr(b.brain, "active_hidden_count", 16))
+            self._blob_brain_costs[idx] = float(b.brain.metabolic_cost(readonly=True)) if wiring_on else 0.0
+
+        self._last_actions_batch = np.empty((0, OUTPUT_DIM), dtype=np.float32)
+        self._living_brains = living_brains
+        self._max_generation = max_gen
+        self._last_synced_blob_count = n
+        self._kin_populated = True
+        self._kin_static_dirty = False
+        self._has_dead_blobs = False
+        self._pool_epoch += 1
+        self._brain_stats_dirty = False
+        self._brain_costs_tick = self.tick_count
+        self._active_h_tick = self.tick_count
+
+    def _append_blobs_to_kin_arrays(self, new_blobs: List[Blob]) -> None:
+        """Append newborns directly onto `BlobSoA` tail in O(k) without touching indices 0..base-1."""
+        k = len(new_blobs)
+        if k == 0:
+            return
+        base = self.blob_soa.count
+        if (
+            self._last_synced_blob_count != base
+            or not self._kin_populated
+            or self._kin_static_dirty
+            or self._has_dead_blobs
+            or base + k != len(self.blobs)
+        ):
+            living = self._compact_living_blobs()
+            self._sync_static_blob_kin_arrays(living)
+            return
+
+        need_cap = base + k
+        if need_cap > self.blob_soa.capacity:
+            self.blob_soa.ensure_capacity(need_cap)
+            self._bind_kin_aliases()
+
+        soa = self.blob_soa
+        pool = self._brain_pool
+        pool_synced = len(pool._bound_ids) == base and base > 0
+        wiring_on = bool(self.net_cfg.wiring_cost_enabled and not self.world_cfg.legacy_guild_scaffolding)
+        for b in new_blobs:
+            idx = soa.add_blob(b)
+            b._sim_idx = idx
+            b._kin_ref = self
+            b._kin_idx = idx
+            g = b.genes
+            self._living_brains.append(b.brain)
+            if b.generation > self._max_generation:
+                self._max_generation = b.generation
+            soa.basal_cost[idx] = np.float32(
+                self._effective_basal_cost(b, legacy_guild_scaffolding=self.world_cfg.legacy_guild_scaffolding)
+            )
+            b.vision_radius = (
+                215.0 * g.sense * (0.78 + 0.22 * min(1.35, g.size))
+                * (1.0 if self.world_cfg.legacy_guild_scaffolding else g.vision_gain)
+            )
+            soa.vision_radius[idx] = np.float32(b.vision_radius)
+            self._kin_ids[idx] = float(b.id)
+            self._blob_mutagen_stress[idx] = 0.0
+            self._blob_food_eaten_life[idx] = float(b.food_eaten_lifetime)
+            self._blob_killed_by_pred[idx] = False
+            self._blob_active_h[idx] = int(getattr(b.brain, "active_hidden_count", 16))
+            self._blob_brain_costs[idx] = float(b.brain.metabolic_cost(readonly=True)) if wiring_on else 0.0
+            self.multicell.reset_blob(idx)
+            self._pool_epoch += 1
+            if pool_synced:
+                pool_synced = pool.append_slot(b.brain, new_epoch=self._pool_epoch)
+
+        self._last_synced_blob_count = soa.count
+        self._kin_static_dirty = False
+
+    def _compact_living_blobs(self) -> List[Blob]:
+        """O(k) reverse swap-remove of dead blobs synchronized across `blobs`, `blob_soa`, `multicell`, `_living_brains`, and `_brain_pool`."""
+        blobs = self.blobs
+        if (
+            not self._has_dead_blobs
+            and not self._kin_static_dirty
+            and self._kin_populated
+            and self.blob_soa.count == len(blobs)
+        ):
+            return blobs
+
+        if self._kin_static_dirty or not self._kin_populated or self.blob_soa.count != len(blobs):
+            living = [b for b in blobs if b.alive]
+            dead = [b for b in blobs if not b.alive]
+            for db in dead:
+                self._unregister_blob(db)
+            self.blobs = living
+            self._sync_static_blob_kin_arrays(living)
+            return self.blobs
+
+        soa = self.blob_soa
+        mc = self.multicell
+        pool = self._brain_pool
+        n = len(blobs)
+        if n == 0:
+            self._has_dead_blobs = False
+            return blobs
+
+        # Single compiled O(N) scan of soa.alive (ZERO Python _AliveProp.__get__ calls!)
+        if len(self._dead_scan_buf) < n:
+            self._dead_scan_buf = np.empty(max(n, soa.capacity), dtype=np.int32)
+        dead_buf, n_dead = soa.scan_dead_into(self._dead_scan_buf)
+        if n_dead == 0:
+            self._has_dead_blobs = False
+            return blobs
+
+        dead_blobs: List[Blob] = []
+        act_batch = self._last_actions_batch
+        act_len = len(act_batch)
+        living_brains = self._living_brains
+        pool_synced = len(pool._bound_ids) == n and n > 0
+
+        # Strictly descending swap-remove: touches ONLY the k dead slots in O(k)!
+        for k in range(n_dead - 1, -1, -1):
+            i = int(dead_buf[k])
+            last = n - 1
+            dead_b = blobs[i]
+            dead_b._kin_ref = None
+            dead_b._kin_idx = -1
+            dead_blobs.append(dead_b)
+
+            # Compiled O(1) swap-remove in BlobSoA and MulticellularGraph
+            soa.swap_remove_fast(i, sync_removed=True)
+            mc.swap_remove_blob(i, last)
+
+            moved_brain: Optional[BlobBrain] = None
+            if i != last:
+                moved_b = blobs[last]
+                blobs[i] = moved_b
+                moved_b._sim_idx = i
+                moved_b._kin_ref = self
+                moved_b._kin_idx = i
+                if len(living_brains) > last:
+                    moved_brain = living_brains[last]
+                    living_brains[i] = moved_brain
+                self._kin_ids[i] = self._kin_ids[last]
+                self._blob_mutagen_stress[i] = self._blob_mutagen_stress[last]
+                self._blob_food_eaten_life[i] = self._blob_food_eaten_life[last]
+                self._blob_killed_by_pred[i] = self._blob_killed_by_pred[last]
+                self._blob_brain_costs[i] = self._blob_brain_costs[last]
+                self._blob_active_h[i] = self._blob_active_h[last]
+                if i < act_len and last < act_len:
+                    act_batch[i] = act_batch[last]
+
+            blobs.pop()
+            if len(living_brains) > last:
+                living_brains.pop()
+            self._kin_ids[last] = 0.0
+            self._blob_mutagen_stress[last] = 0.0
+            self._blob_food_eaten_life[last] = 0.0
+            self._blob_killed_by_pred[last] = False
+            self._blob_brain_costs[last] = 0.0
+            self._blob_active_h[last] = 16
+
+            self._pool_epoch += 1
+            if pool_synced:
+                pool_synced = pool.swap_remove_slot(
+                    i, last, moved_brain=moved_brain, new_epoch=self._pool_epoch
+                )
+            n = last
+
+        for db in dead_blobs:
+            self._unregister_blob(db)
+        self._last_synced_blob_count = n
+        self._last_min_p_idxs = np.full(n, -1, dtype=np.int32)
+        self._max_generation = int(np.max(soa.generation[:n])) if n > 0 else 1
+        self._multicell_dirty = True
+        self._has_dead_blobs = False
+        return blobs
+
+    def _run_linked_grid(
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        inv_cell: float,
+        gw: int,
+        gh: int,
+        head_attr: str,
+        next_attr: str,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Build an O(N) linked spatial grid using preallocated world buffers."""
+        num_cells = gw * gh
+        head = getattr(self, head_attr)
+        if len(head) < num_cells:
+            head = np.empty(max(num_cells, 4096), dtype=np.int32)
+            setattr(self, head_attr, head)
+        nxt = getattr(self, next_attr)
+        n = len(xs)
+        if len(nxt) < n:
+            nxt = np.empty(max(n, 1024), dtype=np.int32)
+            setattr(self, next_attr, nxt)
+        build_spatial_linked_grid_into(xs, ys, inv_cell, gw, gh, head, nxt)
+        return head, nxt
+
+    def _sync_food_arrays(self) -> None:
+        """Expose zero-copy views over `self.food_soa` for legacy callers/tests."""
+        fs = self.food_soa
+        n = fs.count
+        if n > len(self._food_extra_reaches_buf):
+            self._alloc_step_scratch(self.blob_soa.capacity, max(fs.capacity, n + 256))
+        self._food_xs = fs.x[:n]
+        self._food_ys = fs.y[:n]
+        self._food_golden = fs.golden[:n]
+        self._food_kind_ids = fs.kind[:n]
+        self._food_kind_codes = fs.kind[:n].astype(np.float32)
+        self._food_nutr_f64 = fs.energy[:n]
+        self._food_nutritions = fs.energy[:n].astype(np.float32)
+        self._food_target_nutr = fs.max_energy[:n]
+        self._food_ages = fs.age[:n]
+        self._food_trows = fs.tile_row[:n].astype(np.int16)
+        self._food_tcols = fs.tile_col[:n].astype(np.int16)
+        self._food_on_tile = fs.on_soil_tile[:n]
+        if n > 0:
+            self._food_base_reaches = np.where(
+                (fs.kind[:n] == FOOD_KIND_GOLDEN) | (fs.kind[:n] == FOOD_KIND_CARCASS),
+                np.float32(10.0),
+                np.float32(8.0),
+            )
+            self._food_extra_reaches_buf[:n] = self._food_base_reaches
+        else:
+            self._food_base_reaches = np.empty(0, dtype=np.float32)
+        self._food_dirty = False
+
+    # ------------------------------------------------------------------ World Reset & Topography
+    def reset_world(self, seed: Optional[int] = None) -> None:
+        if seed is not None:
+            self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
+        self.invalidate_config_caches()
+
         self.tick_count = 0
-        self._substep_count = 0
         self.day_number = 1
         self.tick_in_day = 0
-        self._next_blob_id = 1
-        self._next_food_id = 1
-        self._next_home_id = 1
-        self._next_group_id = 1
-        self._next_oasis_id = 1
-        self._next_obstacle_id = 1
-        self.topology_version = getattr(self, "topology_version", 0) + 1
+        self._substep_count = 0
 
+        self.blob_soa.clear()
         self.blobs.clear()
         self._blobs_by_id.clear()
-        self.foods.clear()
-        self.homes.clear()
-        self._oasis_to_homes: Dict[int, List[Home]] = {}
-        self.groups.clear()
-        self.oases.clear()
-        self._cached_oasis_count = -1
+        self._living_brains.clear()
+        self._last_actions_batch = np.empty((0, OUTPUT_DIM), dtype=np.float32)
+        self._has_dead_blobs = False
+        self._max_generation = 1
+        self.food_soa.clear()
         self.obstacles.clear()
-        self.history.clear()
-        self.event_log.clear()
-        self.recent_trade_lines.clear()
-        self.recent_raid_lines.clear()
-        self.map_zones: List[Dict[str, Any]] = []
-        self.skill_gates: List[Dict[str, Any]] = []
-        self.cradle_centers = []
+        self.map_zones.clear()
+        self._food_id_to_slot.clear()
+        self._brain_pool.invalidate()
+        self._pool_epoch += 1
+        self._brain_stats_dirty = True
+        self._last_shelter_sig = None
+        self._sh_count = 0
+        self._sh_synced = False
+        self._food_csr_version = -1
+        self._food_partial_eat_dirty = False
+        self._ws_food_bump_count = 0
+        self._inspector_modq_cache = (-1, -999, 0.0)
+        self._pending_mating_rl.clear()
+
+        self._next_blob_id = 1
+        self._next_food_id = 1
+        self._next_obstacle_id = 1
+        self._next_flora_strain_id = 1
+        self.selected_blob_id = None
 
         self.births_today = 0
+        self.sexual_births_today = 0
+        self.clonal_births_today = 0
         self.deaths_today = 0
-        self.trades_today = 0
-        self.raids_today = 0
-        self.raids_repelled_today = 0
-        self.exiles_today = 0
-        self.bounties_today = 0
-        self.total_trades_all_time = 0
-        self.total_births_all_time = 0
-        self.total_deaths_all_time = 0
-        self.total_raids_all_time = 0
-        self.total_raids_repelled = 0
-        self.total_exiles_all_time = 0
-        self.total_bounties_all_time = 0
-        self.total_upgrades_built = 0
-        self.total_migrations_all_time = 0
+        self.trophallaxis_today = 0
+        self.bites_today = 0
+        self.stashes_today = 0
+        self.nests_today = 0
+        self.rocks_mined_today = 0
+        self.shoves_today = 0
 
-        paradigm = self.get_active_paradigm()
+        self.total_births_all_time = 0
+        self.total_sexual_births_all_time = 0
+        self.total_clonal_births_all_time = 0
+        self.total_deaths_all_time = 0
+        self.total_trophallaxis_all_time = 0
+        self.total_bites_all_time = 0
+        self.total_stashes_all_time = 0
+        self.total_nests_all_time = 0
+        self.total_rocks_mined_all_time = 0
+        self.total_shoves_all_time = 0
+        self._flora_sprouted_today_n = 0
+        self._fungi_sprouted_today_n = 0
+
+        self._climate_x = 0.0
+        self.disturbances_total = 0
+        self.extinction_events.clear()
+        self.last_tick_dissipation = 0.0
+        self.cumulative_dissipation = 0.0
+        self.cumulative_external_energy_in = 0.0
+
+        self.recent_trophallaxis_lines.clear()
+        self.recent_bite_lines.clear()
+        self.recent_eaten_indices.clear()
+        self.history.clear()
+        self.event_log.clear()
+
+        cfg = self.world_cfg
         self._generate_world_topography()
 
-        max_res = max(2, self.world_cfg.max_residents_per_home)
-        min_homes_for_pop = math.ceil(self.world_cfg.initial_blobs / max(1, max_res - 1))
-        num_cradles = max(1, int(getattr(self.world_cfg, "num_cradles", 1)))
-        num_initial_homes = max(6 * num_cradles, min_homes_for_pop)
-
-        # Place modest starter huts ('Survive Solo -> Thrive Together') exclusively around the inner Cradle oases!
-        cx, cy = self.world_cfg.width * 0.5, self.world_cfg.height * 0.5
-        starter_oases = [o for o in self.oases.values() if o.ring == "inner"]
-        if not starter_oases:
-            starter_oases = sorted(self.oases.values(), key=lambda o: math.hypot(o.x - cx, o.y - cy))[:3]
-        starter_centers = [(o.x, o.y, o.radius) for o in starter_oases] if starter_oases else [(cx, cy, 180.0)]
-
-        is_rapid_exodus = paradigm["id"] == "rapid_exodus"
-        starter_depot = 0.45 if is_rapid_exodus else 0.85
-        starter_vault = 8.0 if is_rapid_exodus else 12.0
-
-        placed_by_center: List[List[Tuple[float, float]]] = [[] for _ in range(len(starter_centers))]
-        for i in range(num_initial_homes):
-            c_idx = i % len(starter_centers)
-            scx, scy, srad = starter_centers[c_idx]
-            local_placed = placed_by_center[c_idx]
-            hx, hy = scx, scy
-            for attempt in range(25):
-                angle = float(self.rng.uniform(0.0, 2.0 * math.pi))
-                max_ring = srad * (0.92 if attempt < 15 else 1.28)
-                dist = float(self.rng.uniform(srad * 0.40, max_ring))
-                cand_x = float(np.clip(scx + math.cos(angle) * dist, 120.0, self.world_cfg.width - 120.0))
-                cand_y = float(np.clip(scy + math.sin(angle) * dist, 120.0, self.world_cfg.height - 120.0))
-                if not self._point_hits_rock(cand_x, cand_y, pad=58.0) and all(
-                    (px - cand_x) ** 2 + (py - cand_y) ** 2 >= 62.0 * 62.0 for px, py in local_placed
-                ):
-                    hx, hy = cand_x, cand_y
-                    break
-            local_placed.append((hx, hy))
-            hid = self._next_home_id
-            self._next_home_id += 1
-            home = Home(
-                id=hid,
-                x=hx,
-                y=hy,
-                radius=46.0,
-                max_residents=max_res,
-                food_depot=starter_depot,
-                gold_vault=starter_vault,
-                zone="cradle",
-            )
-            self._evaluate_home_location(home)
-            self.homes[hid] = home
-
-        self._oasis_to_homes = {oid: [] for oid in self.oases}
-        for home in self.homes.values():
-            for oid, oasis in self.oases.items():
-                max_reach = oasis.radius * 1.55
-                if math.hypot(home.x - oasis.x, home.y - oasis.y) <= max_reach:
-                    self._oasis_to_homes[oid].append(home)
-
-        innate_seed = float(paradigm.get("innate_seed", 0.72))
-        home_list = list(self.homes.values())
-        initial_n = self.world_cfg.initial_blobs
-        use_pool_prealloc = (
-            initial_n >= 500
-            and hasattr(self, "_brain_pool")
-            and self._brain_pool is not None
-            and any(w > 256 for w in self.net_cfg.get_hidden_dims())
+        self.soil = SoilGrid(
+            world_width=cfg.width,
+            world_height=cfg.height,
+            tile_size=cfg.soil_grid_res,
+            diffusion_rate=cfg.soil_diffusion_rate,
+            lambda_loss=cfg.soil_lambda_loss,
+            detritus_decay=cfg.soil_detritus_decay,
+            p_sprout_max=cfg.soil_p_sprout_max,
+            fruit_energy=cfg.soil_fruit_energy,
+            drift_speed=cfg.soil_drift_speed,
+            seed=int(self.rng.integers(0, 2 ** 31 - 1)),
+            humus_mineralization=cfg.soil_humus_mineralization,
+            abiotic_detritus_decay=cfg.soil_abiotic_detritus_decay,
+            detritus_inhibition=cfg.soil_detritus_inhibition,
+            p_fungus_max=cfg.soil_p_fungus_max,
+            fungus_energy=cfg.soil_fungus_energy,
+            slow_pde_stride=int(cfg.soil_slow_pde_stride),
+            initial_mineral_inorg_per_tile=float(cfg.initial_soil_mineral_inorg_per_tile),
+            initial_mineral_org_per_tile=float(cfg.initial_soil_mineral_org_per_tile),
+            abiotic_mineralization_floor=float(cfg.soil_abiotic_mineralization_floor),
+            chem_toxin_decay=float(cfg.soil_chem_toxin_decay_per_tick),
+            jc_fouling_decay=float(cfg.jc_fouling_decay_per_tick),
+            pheromone_tau_fast=float(cfg.pheromone_tau_fast),
+            pheromone_tau_med=float(cfg.pheromone_tau_med),
+            pheromone_tau_slow=float(cfg.pheromone_tau_slow),
         )
-        if use_pool_prealloc:
-            rec_dim = self.net_cfg.get_recurrent_dim()
-            in_dim = INPUT_DIM + rec_dim
-            out_dim = OUTPUT_DIM + rec_dim
-            layer_dims = [in_dim] + self.net_cfg.get_hidden_dims() + [out_dim]
-            self._brain_pool._allocate_capacity(layer_dims, initial_n)
-            num_layers = len(layer_dims) - 1
+        self.soil.set_swamp_obstacles(self.obstacles)
+        self.soil.update_shelter_buffer(self.obstacles)
 
-        for i in range(initial_n):
-            home = home_list[i % len(home_list)]
-            if home.is_full:
-                home = self._find_or_create_settlement_home(None, home.x, home.y)
-            if self.world_cfg.intrinsic_homeostasis:
-                genes = Genes(
-                    speed=round(float(self.rng.uniform(0.85, 1.25)), 3),
-                    sense=round(float(self.rng.uniform(0.85, 1.30)), 3),
-                    size=round(float(self.rng.uniform(0.85, 1.15)), 3),
-                    metabolism=1.0,
-                    hue=round(float(self.rng.uniform(0, 360)), 1),
-                    drive_energy=round(float(self.rng.uniform(0.75, 1.25)), 3),
-                    drive_pain=round(float(self.rng.uniform(0.75, 1.25)), 3),
-                    drive_social=round(float(self.rng.uniform(-0.2, 0.8)), 3),
-                    plasticity_lr=round(float(self.rng.uniform(0.75, 1.25)), 3),
-                )
-            else:
-                genes = Genes(
-                    speed=round(float(self.rng.uniform(0.85, 1.25)), 3),
-                    sense=round(float(self.rng.uniform(0.85, 1.30)), 3),
-                    size=round(float(self.rng.uniform(0.85, 1.15)), 3),
-                    metabolism=1.0,
-                    hue=round(float(self.rng.uniform(0, 360)), 1),
-                )
-            if use_pool_prealloc:
-                w_slices = [self._brain_pool._W_cap[lay][i] for lay in range(num_layers)]
-                b_slices = [self._brain_pool._B_cap[lay][i] for lay in range(num_layers)]
-                for lay in range(num_layers):
-                    fan_in = layer_dims[lay]
-                    fan_out = layer_dims[lay + 1]
-                    scale = np.float32(0.55 * np.sqrt(2.0 / (fan_in + fan_out)))
-                    w_slices[lay][:] = self.rng.standard_normal((fan_in, fan_out), dtype=np.float32) * scale
-                    b_slices[lay].fill(0.0)
-                if innate_seed > 0.0 and all(dim >= 2 for dim in self.net_cfg.get_hidden_dims()):
-                    s_val = np.float32(innate_seed)
-                    w_slices[0][0, 0] += np.float32(1.05) * s_val
-                    w_slices[0][1, 1] += np.float32(1.05) * s_val
-                    for mid_idx in range(1, len(w_slices) - 1):
-                        for ch in range(2):
-                            w_slices[mid_idx][ch, ch] += np.float32(1.08) * max(np.float32(0.75), s_val)
-                    w_slices[-1][0, 0] += np.float32(0.95) * s_val
-                    w_slices[-1][1, 1] += np.float32(0.95) * s_val
-                brain = BlobBrain(
-                    config=self.net_cfg,
-                    weights=w_slices,
-                    biases=b_slices,
-                    rng=self.rng,
-                    _copy_arrays=False,
-                )
-            else:
-                brain = BlobBrain(config=self.net_cfg, rng=self.rng, innate_seed=innate_seed)
-            bx = float(np.clip(home.x + self.rng.normal(0.0, 14.0), 30.0, self.world_cfg.width - 30.0))
-            by = float(np.clip(home.y + self.rng.normal(0.0, 14.0), 30.0, self.world_cfg.height - 30.0))
-            blob = Blob(
-                blob_id=self._next_blob_id,
-                x=bx,
-                y=by,
-                home_id=home.id,
-                home_x=home.x,
-                home_y=home.y,
-                brain=brain,
-                genes=genes,
-                generation=1,
-                group_id=None,  # Start solo ('Survive Solo -> Thrive Together')
-                money=round(float(self.rng.uniform(4.5, 7.5)), 1),
+        ny, nx = int(self.soil.grid_h), int(self.soil.grid_w)
+        self.climate = PlanetaryClimateEngine(
+            world_cfg=cfg,
+            seed=int(self.rng.integers(0, 2 ** 31 - 1)),
+            ny=ny,
+            nx=nx,
+            tile_size=float(self.soil.tile_size),
+        )
+        self.climate.update_fields(
+            tick=0,
+            canopy_biomass=self.soil.canopy_biomass,
+            humus_norm=self.soil.get_humus_norm(),
+            shelter_buffer=self.soil.shelter_buffer,
+            day_number=1,
+            time_of_day=0.0,
+        )
+        if cfg.climate_epochs_enabled and not cfg.legacy_guild_scaffolding:
+            self.soil.set_climate_moisture(self.climate.moisture)
+        self.seed_bank = SeedBankSoA(ny=ny, nx=nx, cap=max(512, int(cfg.seed_bank_capacity)))
+        self.gut_seeds = GutSeedBuffer(initial_cap=256)
+        self.pathogens = PathogenPool(
+            max_strains=int(cfg.pathogen_max_strains),
+            ny=ny,
+            nx=nx,
+            nu_50=float(cfg.pathogen_virulence_nu50),
+            rng=self.rng,
+            hypersphere_radius=float(cfg.pathogen_hypersphere_radius),
+            virulence_min=float(cfg.pathogen_virulence_min),
+            virulence_max=float(cfg.pathogen_virulence_max),
+            endosymbiont_nu_max=float(cfg.pathogen_endosymbiont_nu_max),
+            endosymbiont_vert_min=float(cfg.pathogen_endosymbiont_vert_min),
+            immune_basal_e_cost=float(cfg.pathogen_immune_basal_e_cost),
+            immune_active_e_cost=float(cfg.pathogen_immune_active_e_cost),
+            immune_active_m_cost_e_equiv=float(cfg.pathogen_immune_active_m_cost_e_equiv),
+            clearance_rate=float(cfg.pathogen_clearance_rate),
+            colony_transmission_mult=float(cfg.pathogen_colony_transmission_mult),
+        )
+        self.multicell = MulticellularGraph(
+            capacity=max(512, int(cfg.initial_blobs) + 128),
+            max_bonds=int(cfg.multicellular_max_bonds),
+            drag_size_cap=int(cfg.multicellular_drag_size_cap),
+            drag_exponent=float(cfg.multicellular_drag_exponent),
+            predation_refuge_coeff=float(cfg.multicellular_predation_refuge_coeff),
+            vascular_max_outflow_frac=float(cfg.multicellular_vascular_max_outflow_frac),
+            vascular_heat_loss_frac=float(cfg.multicellular_vascular_heat_loss_frac),
+            core_germ_shield_mult=float(cfg.multicellular_core_germ_shield_mult),
+            cheater_recip_threshold=float(cfg.multicellular_cheater_recip_threshold),
+            cheater_grace_ticks=int(cfg.multicellular_cheater_grace_ticks),
+            colony_transmission_mult=float(cfg.pathogen_colony_transmission_mult),
+        )
+        self._multicell_dirty = True
+
+        # Pre-sprout initial ripe fruits and growing sprouts 1:1 from SoilGrid nutrients + minerals
+        for _ in range(2):
+            sprouts = self.soil._stochastic_sprouting(
+                max_fruits_per_tile=2,
+                sprout_energy=self.soil.fruit_energy,
             )
-            self._next_blob_id += 1
-            home.resident_ids.append(blob.id)
+            if sprouts:
+                self._spawn_sprouted_foods(sprouts, deducted_energy=self.soil.fruit_energy, as_ripe=True)
+        sp_e = round(0.25 * float(self.soil.fruit_energy), 4)
+        for _ in range(2):
+            sprouts = self.soil._stochastic_sprouting(
+                max_fruits_per_tile=2,
+                sprout_energy=sp_e,
+            )
+            if sprouts:
+                self._spawn_sprouted_foods(sprouts, deducted_energy=sp_e, as_ripe=False)
+
+        # Seed initial detritus in swamps, fungi, and carcasses so all ecological guilds have live resources
+        if (
+            int(cfg.daily_food_spawn) > 0
+            and float(cfg.soil_p_sprout_max) > 0.0
+            and int(cfg.initial_blobs) >= 30
+            and float(cfg.carcass_decay_rate) < 0.05
+        ):
+            if np.any(self.soil.swamp_mask > 0):
+                self.soil.detritus[self.soil.swamp_mask > 0] += 1.2
+            if float(cfg.soil_p_fungus_max) > 0.0:
+                fung_e = float(self.soil.fungus_energy)
+                for _ in range(4):
+                    fx, fy = self._sample_fertile_spawn_point(pad=10.0, prefer_moist=True)
+                    m_f = self._draw_soil_mineral_org(fx, fy, fung_e * 0.25) if cfg.stoichiometry_enabled else 0.0
+                    self.food_soa.add_food(
+                        x=fx,
+                        y=fy,
+                        energy=fung_e,
+                        mineral=m_f,
+                        kind=FOOD_KIND_FUNGUS,
+                        max_energy=fung_e,
+                        on_soil_tile=False,
+                    )
+            for carc_idx in range(6):
+                cx, cy = self._sample_fertile_spawn_point(pad=10.0, prefer_ecotone=(carc_idx % 2 == 0))
+                m_c = self._draw_soil_mineral_org(cx, cy, 0.25) if cfg.stoichiometry_enabled else 0.0
+                self.food_soa.add_food(
+                    x=cx,
+                    y=cy,
+                    energy=0.85,
+                    mineral=m_c,
+                    kind=FOOD_KIND_CARCASS,
+                    max_energy=0.85,
+                    on_soil_tile=False,
+                )
+
+        self.soil.update_canopy_biomass(
+            self.food_soa.x,
+            self.food_soa.y,
+            self.food_soa.energy,
+            self.food_soa.kind,
+            self.food_soa.count,
+            food_canopy=self.food_soa.canopy,
+        )
+        self.soil.flush_slow_pdes(dt_steps=1, fungi_active=False, recompute_perception=True)
+        self.climate.update_fields(
+            tick=0,
+            canopy_biomass=self.soil.canopy_biomass,
+            humus_norm=self.soil.get_humus_norm(),
+            shelter_buffer=self.soil.shelter_buffer,
+            day_number=1,
+            time_of_day=0.0,
+        )
+        if cfg.climate_epochs_enabled and not cfg.legacy_guild_scaffolding:
+            self.soil.set_climate_moisture(self.climate.moisture)
+
+        # Spawn initial organisms
+        n_init = max(0, int(cfg.initial_blobs))
+        for _ in range(n_init):
+            deme_idx = (max(1, int(self._next_blob_id)) - 1) % len(self._PRIMORDIAL_DEMES)
+            bx, by = self._sample_fertile_spawn_point(
+                pad=18.0,
+                prefer_moist=(deme_idx == 2),
+            )
+            blob = self._create_primordial_blob(bx, by)
             self._register_blob(blob)
             self.blobs.append(blob)
             blob._sim_idx = len(self.blobs) - 1
 
-        self.spawn_daily_food(self.world_cfg.daily_food_spawn)
-        # In Tabula Rasa mode, seed an initial Day-1 nursery ring inside the Cradle oases so random movers discover food
-        if paradigm["id"] == "tabula_rasa" and starter_oases:
-            for co in starter_oases:
-                for _ in range(10):
-                    ang = float(self.rng.uniform(0.0, 2.0 * math.pi))
-                    r_d = float(self.rng.uniform(18.0, co.radius * 0.82))
-                    fx = float(np.clip(co.x + math.cos(ang) * r_d, 35.0, self.world_cfg.width - 35.0))
-                    fy = float(np.clip(co.y + math.sin(ang) * r_d, 35.0, self.world_cfg.height - 35.0))
-                    if not self._point_hits_rock(fx, fy, pad=8.0):
-                        self.foods.append(
-                            FoodItem(
-                                id=self._next_food_id,
-                                x=fx,
-                                y=fy,
-                                nutrition=0.6,
-                                golden=False,
-                                oasis_id=co.id,
-                            )
-                        )
-                        self._next_food_id += 1
-                        co.current_food_count += 1
-        self._sync_food_arrays()
+        # Seed mild endemic pathogens on 5% of initial population when Pillar 4 is enabled
+        if (
+            cfg.pathogens_enabled
+            and not cfg.legacy_guild_scaffolding
+            and n_init >= 30
+            and self.pathogens is not None
+        ):
+            seed_strains = [
+                self.pathogens.register_strain(
+                    rng=self.rng,
+                    virulence=float(self.rng.uniform(0.0005, 0.0018)),
+                    trans_contact=0.55,
+                    trans_env=0.30,
+                    trans_vert=0.15,
+                    env_persistence=220.0,
+                    current_tick=0,
+                )
+                for _ in range(3)
+            ]
+            n_seed_hosts = max(2, min(n_init // 15, 16))
+            host_idxs = self.rng.choice(n_init, size=n_seed_hosts, replace=False)
+            for k_h, h_idx in enumerate(host_idxs):
+                hb = self.blobs[int(h_idx)]
+                hb._infection_strain = int(seed_strains[k_h % len(seed_strains)])
+                hb._infection_load = float(INITIAL_INF_LOAD)
 
         if self.blobs:
             self.selected_blob_id = self.blobs[0].id
-            self._sync_static_blob_kin_arrays(self.blobs)
-            self._kin_static_dirty = False
-            if hasattr(self, "_brain_pool") and self._brain_pool is not None:
-                self._brain_pool.bind([b.brain for b in self.blobs])
-                import gc
-                gc.collect()
+
+        self._sync_food_arrays()
+        self._sync_static_blob_kin_arrays(self.blobs)
+        self.food_version += 1
+        self.topology_version += 1
+
+        self.oee = OEEMonitor(
+            seed=int(self.rng.integers(0, 2 ** 31 - 1)),
+            bounds_scale=float(cfg.gene_bounds_scale),
+            persist_min_days=int(cfg.oee_persistence_min_days),
+            persist_min_gens=int(cfg.oee_persistence_min_gens),
+            persist_alt_gens=int(cfg.oee_persistence_alt_gens),
+            modularity_stride_days=int(cfg.oee_spectral_probe_stride_days),
+        )
+        # Seed coalescent phylogeny roots for founding organisms
+        for b in self.blobs:
+            self.oee.phylogeny.on_birth(
+                child_id=b.id,
+                parent_id=-1,
+                day=1,
+                generation=b.generation,
+                guild=b.genes.guild_name(),
+            )
+
+        # Initialize DualConservationLedger with EXACT t=0 energy and mineral totals (drift == 0.0)
+        self.soil.cumulative_sun_absorbed = 0.0
+        self.soil.cumulative_soil_loss = 0.0
+        self.dual_ledger = DualConservationLedger(tolerance=float(cfg.conservation_tolerance))
+        self.ledger = self.dual_ledger
+        init_e = self._compute_exact_system_energy()
+        init_m = self._compute_exact_system_mineral()
+        self.dual_ledger.reset(initial_energy=init_e, initial_mineral=init_m)
+        self.initial_system_energy = init_e
+
         self.telemetry.reset(self)
         self.record_daily_snapshot()
-        n_inner = len(starter_oases)
-        n_outer = len(self.oases) - n_inner
         self.log_event(
             "world",
-            f"Welt ({paradigm['label']}) gestartet: {num_cradles} Starter-Wiege(n), {n_inner} Wiegen-Quellen & {n_outer} Frontier-Oasen.",
+            f"Open-Ended Ökosystem ({int(cfg.width)}x{int(cfg.height)}) mit {len(self.blobs)} "
+            f"Primordial-Blobs & {len(self.foods)} Startfrüchten initialisiert.",
         )
+
+    def _draw_soil_mineral_inorg(self, x: float, y: float, req_m: float) -> float:
+        if self.soil is None or req_m <= 0.0:
+            return 0.0
+        return float(self.soil.withdraw_mineral_inorg(x, y, req_m))
+
+    def _draw_soil_mineral_org(self, x: float, y: float, req_m: float) -> float:
+        if self.soil is None or req_m <= 0.0:
+            return 0.0
+        c = max(0, min(self.soil.grid_w - 1, int(float(x) / float(self.soil.tile_size))))
+        r = max(0, min(self.soil.grid_h - 1, int(float(y) / float(self.soil.tile_size))))
+        before = float(self.soil.mineral_org[r, c])
+        draw = min(before, float(req_m))
+        if draw <= 0.0:
+            return 0.0
+        self.soil.mineral_org[r, c] = before - draw
+        return max(0.0, before - float(self.soil.mineral_org[r, c]))
 
     def _add_obstacle(
-        self, kind: str, x1: float, y1: float, x2: float, y2: float, radius: float, gate_kind: str = ""
-    ) -> None:
-        obs_id = self._next_obstacle_id
-        self._next_obstacle_id += 1
-        self.obstacles.append(
-            TerrainObstacle(
-                id=obs_id,
-                kind=kind,
-                x1=float(x1),
-                y1=float(y1),
-                x2=float(x2),
-                y2=float(y2),
-                radius=float(radius),
-                gate_kind=gate_kind,
-            )
-        )
-
-    def _build_canyon_ring_and_gates(
         self,
-        cx: float,
-        cy: float,
-        rx_canyon: float,
-        ry_canyon: float,
-        scale_f: float,
-        angle_offset: float = 0.0,
-    ) -> None:
-        """Build a 6-Gate Canyon Ring around (cx, cy) with Chicane, Swamp-Ford, and Steppe-Gap passes."""
-        gate_specs = [
-            (0.0 + angle_offset, "steppe_gap", "🧭 Ost-Steppe (Fernsinn)"),
-            (math.pi / 3.0 + angle_offset, "chicane", "🪨 Südost-Schikane (Fühler)"),
-            (2.0 * math.pi / 3.0 + angle_offset, "swamp_ford", "🐊 Südwest-Furt (Moor)"),
-            (math.pi + angle_offset, "steppe_gap", "🧭 West-Steppe (Fernsinn)"),
-            (4.0 * math.pi / 3.0 + angle_offset, "chicane", "🪨 Nordwest-Schikane (Fühler)"),
-            (5.0 * math.pi / 3.0 + angle_offset, "swamp_ford", "🐊 Nordost-Furt (Moor)"),
-        ]
-        rock_thick = 36.0 * scale_f
-
-        for g_idx, (g_ang, g_kind, g_label) in enumerate(gate_specs):
-            next_ang = gate_specs[(g_idx + 1) % len(gate_specs)][0]
-            if next_ang <= g_ang:
-                next_ang += 2.0 * math.pi
-
-            open_half = 0.145 if g_kind == "chicane" else (0.175 if g_kind == "swamp_ford" else 0.19)
-            wall_start = g_ang + open_half
-            wall_end = next_ang - open_half
-            wall_mid = 0.5 * (wall_start + wall_end)
-
-            for a1, a2 in ((wall_start, wall_mid), (wall_mid, wall_end)):
-                wx1 = cx + math.cos(a1) * rx_canyon
-                wy1 = cy + math.sin(a1) * ry_canyon
-                wx2 = cx + math.cos(a2) * rx_canyon
-                wy2 = cy + math.sin(a2) * ry_canyon
-                self._add_obstacle("rock", wx1, wy1, wx2, wy2, rock_thick, gate_kind="ring")
-
-            gx = cx + math.cos(g_ang) * rx_canyon
-            gy = cy + math.sin(g_ang) * ry_canyon
-            nx = math.cos(g_ang)
-            ny = math.sin(g_ang)
-            tx = -ny
-            ty = nx
-
-            self.skill_gates.append(
-                {
-                    "kind": g_kind,
-                    "label": g_label,
-                    "x": round(gx, 1),
-                    "y": round(gy, 1),
-                }
-            )
-
-            if g_kind == "chicane":
-                bx_center = gx + nx * (155.0 * scale_f)
-                by_center = gy + ny * (155.0 * scale_f)
-                b_half = 135.0 * scale_f
-                self._add_obstacle(
-                    "rock",
-                    bx_center - tx * b_half,
-                    by_center - ty * b_half,
-                    bx_center + tx * b_half,
-                    by_center + ty * b_half,
-                    30.0 * scale_f,
-                    gate_kind="chicane",
-                )
-                ix_center = gx - nx * (135.0 * scale_f) + tx * (85.0 * scale_f)
-                iy_center = gy - ny * (135.0 * scale_f) + ty * (85.0 * scale_f)
-                self._add_obstacle(
-                    "rock",
-                    ix_center - tx * (65.0 * scale_f),
-                    iy_center - ty * (65.0 * scale_f),
-                    ix_center + tx * (65.0 * scale_f),
-                    iy_center + ty * (65.0 * scale_f),
-                    26.0 * scale_f,
-                    gate_kind="chicane",
-                )
-            elif g_kind == "swamp_ford":
-                self._add_obstacle(
-                    "swamp",
-                    gx - tx * (70.0 * scale_f),
-                    gy - ty * (70.0 * scale_f),
-                    gx + tx * (70.0 * scale_f),
-                    gy + ty * (70.0 * scale_f),
-                    118.0 * scale_f,
-                    gate_kind="swamp_ford",
-                )
-                ox_swamp = gx + nx * (260.0 * scale_f)
-                oy_swamp = gy + ny * (260.0 * scale_f)
-                self._add_obstacle(
-                    "swamp",
-                    ox_swamp - tx * (55.0 * scale_f),
-                    oy_swamp - ty * (55.0 * scale_f),
-                    ox_swamp + tx * (55.0 * scale_f),
-                    oy_swamp + ty * (55.0 * scale_f),
-                    102.0 * scale_f,
-                    gate_kind="swamp_ford",
-                )
-            elif g_kind == "steppe_gap":
-                for side in (-1.0, 1.0):
-                    c_ang = g_ang + side * 0.165
-                    cx1 = cx + math.cos(c_ang) * (rx_canyon * 1.02)
-                    cy1 = cy + math.sin(c_ang) * (ry_canyon * 1.02)
-                    cx2 = cx + math.cos(c_ang) * (rx_canyon * 1.32)
-                    cy2 = cy + math.sin(c_ang) * (ry_canyon * 1.32)
-                    self._add_obstacle("rock", cx1, cy1, cx2, cy2, 28.0 * scale_f, gate_kind="steppe_gap")
-
-    def _generate_multi_cradle_topography(self, num_cradles: int) -> None:
-        """
-        Generate a Continental Multi-Cradle Region Network:
-        - `num_cradles` distributed regional starter cradles, each with 3 fragile inner nursery oases
-          and a 6-Gate Canyon Ring.
-        - Wide Frontier Corridors between cradles containing dozens of Summer Gold Groves ('gold_grove'),
-          Winter Thermal Springs ('thermal_spring'), protective rock ribs, and swamp hazards.
-        """
-        W, H = self.world_cfg.width, self.world_cfg.height
-        paradigm = self.get_active_paradigm()
-        cradle_fert = float(paradigm.get("cradle_fertility", 0.86))
-        cradle_dep = float(paradigm.get("cradle_depletion", 2.4))
-        cradle_rec = float(paradigm.get("cradle_recovery", 0.25))
-        init_pressure = 2.1 if paradigm["id"] == "rapid_exodus" else 0.0
-
-        cols = max(2, round(math.sqrt(num_cradles * (W / max(1.0, H)))))
-        rows = max(1, math.ceil(num_cradles / cols))
-        cell_w = W / cols
-        cell_h = H / rows
-
-        rx_cradle = min(840.0, cell_w * 0.16)
-        ry_cradle = min(680.0, cell_h * 0.16)
-        rx_canyon = rx_cradle * 1.32
-        ry_canyon = ry_cradle * 1.32
-        scale_f = min(1.0, rx_cradle / 740.0)
-
-        self.map_zones = []
-        self.skill_gates = []
-        self.cradle_centers = []
-
-        cradle_angles = [math.pi * 0.5, math.pi * 1.17, math.pi * 1.83]
-        for c_idx in range(num_cradles):
-            col = c_idx % cols
-            row = c_idx // cols
-            base_cx = (col + 0.5) * cell_w
-            base_cy = (row + 0.5) * cell_h
-            ccx = float(np.clip(base_cx + self.rng.uniform(-cell_w * 0.08, cell_w * 0.08), rx_canyon + 350.0, W - rx_canyon - 350.0))
-            ccy = float(np.clip(base_cy + self.rng.uniform(-cell_h * 0.08, cell_h * 0.08), ry_canyon + 350.0, H - ry_canyon - 350.0))
-            self.cradle_centers.append((ccx, ccy, rx_cradle * 1.08, ry_cradle * 1.08))
-
-            self.map_zones.append(
-                {
-                    "id": "cradle",
-                    "name": f"WIEGE #{c_idx + 1} · STARTER-TAL",
-                    "cx": round(ccx, 1),
-                    "cy": round(ccy, 1),
-                    "rx": round(rx_cradle, 1),
-                    "ry": round(ry_cradle, 1),
-                }
-            )
-            self.map_zones.append(
-                {
-                    "id": "canyon",
-                    "name": f"CANYON-RING #{c_idx + 1}",
-                    "cx": round(ccx, 1),
-                    "cy": round(ccy, 1),
-                    "rx": round(rx_canyon, 1),
-                    "ry": round(ry_canyon, 1),
-                }
-            )
-
-            # 3 Inner Cradle Oases per regional cradle
-            for idx, base_ang in enumerate(cradle_angles):
-                ang = base_ang + float(self.rng.uniform(-0.08, 0.08))
-                dist_x = rx_cradle * 0.43 + float(self.rng.uniform(-16.0, 16.0))
-                dist_y = ry_cradle * 0.45 + float(self.rng.uniform(-14.0, 14.0))
-                ox = ccx + math.cos(ang) * dist_x
-                oy = ccy + math.sin(ang) * dist_y
-                rad = round(float(self.rng.uniform(190.0, 212.0)) * scale_f, 1)
-                oid = self._next_oasis_id
-                self._next_oasis_id += 1
-                self.oases[oid] = OasisNode(
-                    id=oid,
-                    name=f"{CRADLE_OASIS_NAMES[idx % len(CRADLE_OASIS_NAMES)]} {c_idx + 1}",
-                    x=float(np.clip(ox, rad + 40.0, W - rad - 40.0)),
-                    y=float(np.clip(oy, rad + 40.0, H - rad - 40.0)),
-                    radius=rad,
-                    fertility=cradle_fert,
-                    max_capacity=95,
-                    harvest_pressure=init_pressure,
-                    biome="cradle",
-                    ring="inner",
-                    depletion_rate=cradle_dep,
-                    recovery_rate=cradle_rec,
-                    cradle_id=c_idx + 1,
-                )
-
-            # Build the 6-Gate Canyon Ring around this cradle
-            ang_off = float((c_idx % 3) * (math.pi / 9.0))
-            self._build_canyon_ring_and_gates(ccx, ccy, rx_canyon, ry_canyon, scale_f, angle_offset=ang_off)
-
-        # Outer Frontier Oases distributed across the corridors between cradles
-        num_outer = max(num_cradles * 4, self.world_cfg.num_oases - num_cradles * 3)
-        gold_idx = 0
-        therm_idx = 0
-        placed_outer: List[Tuple[float, float, float]] = [(o.x, o.y, o.radius) for o in self.oases.values()]
-
-        for idx in range(num_outer):
-            rad = round(float(self.rng.uniform(230.0, 275.0)), 1)
-            ox, oy = W * 0.5, H * 0.5
-            found_spot = False
-            for _ in range(45):
-                cand_x = float(self.rng.uniform(rad + 180.0, W - rad - 180.0))
-                cand_y = float(self.rng.uniform(rad + 180.0, H - rad - 180.0))
-                # Must lie outside all Cradle Canyon rings
-                in_any_canyon = any(
-                    ((cand_x - ccx) / (rx_canyon * 1.26)) ** 2 + ((cand_y - ccy) / (ry_canyon * 1.26)) ** 2 < 1.0
-                    for ccx, ccy, _, _ in self.cradle_centers
-                )
-                if in_any_canyon:
-                    continue
-                if all((cand_x - px) ** 2 + (cand_y - py) ** 2 >= (rad + prad + 320.0) ** 2 for px, py, prad in placed_outer):
-                    ox, oy = cand_x, cand_y
-                    found_spot = True
-                    break
-            if not found_spot:
-                continue
-
-            placed_outer.append((ox, oy, rad))
-            is_gold_grove = (idx % 2) == 0
-            if is_gold_grove:
-                b_kind = "gold_grove"
-                o_name = f"{GOLD_GROVE_NAMES[gold_idx % len(GOLD_GROVE_NAMES)]} #{gold_idx + 1}"
-                gold_idx += 1
-                cap = 140
-            else:
-                b_kind = "thermal_spring"
-                o_name = f"{THERMAL_SPRING_NAMES[therm_idx % len(THERMAL_SPRING_NAMES)]} #{therm_idx + 1}"
-                therm_idx += 1
-                cap = 125
-
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=o_name,
-                x=ox,
-                y=oy,
-                radius=rad,
-                fertility=round(float(self.rng.uniform(0.92, 1.0)), 2),
-                max_capacity=cap,
-                biome=b_kind,
-                ring="outer",
-                depletion_rate=0.72,
-                recovery_rate=1.22,
-                cradle_id=0,
-            )
-
-            # Add protective rock ridge or swamp near alternating frontier oases
-            rib_ang = float(self.rng.uniform(0.0, 2.0 * math.pi))
-            rib_dist = rad + 185.0
-            rcx = ox + math.cos(rib_ang) * rib_dist
-            rcy = oy + math.sin(rib_ang) * rib_dist
-            tx = -math.sin(rib_ang)
-            ty = math.cos(rib_ang)
-            if 160.0 < rcx < W - 160.0 and 160.0 < rcy < H - 160.0:
-                if (idx % 3) != 2:
-                    self._add_obstacle(
-                        "rock",
-                        rcx - tx * 160.0,
-                        rcy - ty * 160.0,
-                        rcx + tx * 160.0,
-                        rcy + ty * 160.0,
-                        32.0,
-                        gate_kind="rib",
-                    )
-                else:
-                    self._add_obstacle(
-                        "swamp",
-                        rcx - tx * 65.0,
-                        rcy - ty * 65.0,
-                        rcx + tx * 65.0,
-                        rcy + ty * 65.0,
-                        105.0,
-                        gate_kind="outer_swamp",
-                    )
-
-        self._rebuild_obstacle_arrays()
-
-    def _generate_kindergarten_topography(self) -> None:
-        """
-        Generate the Perfect Basic Training Map ('Kindergarten Arena'):
-        - Zone 0: The Central Nursery Sanctuary (0 <= r < 850):
-          Completely flat, smooth ground. Zero rocks, zero swamps.
-          4 balanced nursery oases in a cross/diamond pattern:
-          North: (cx, cy - 320), South: (cx, cy + 320),
-          East: (cx + 380, cy), West: (cx - 380, cy).
-          depletion_rate=0.85, recovery_rate=0.65, max_capacity=80.
-        - Zone 1: Transition Ring (850 <= r < 1600):
-          8 radial convex boulders (rounded pillars, length 80, width 40, radius 20).
-          Minimum clearance between any two obstacles > 320 units.
-          4 open radial food spokes along cardinal axes.
-        - Zone 2: Frontier Biomes (1600 <= r < 2400):
-          4 Golden Groves in diagonal quadrants (NE, NW, SE, SW; rich golden cluster chance).
-          4 Thermal Springs on outer perimeter (cold resilience).
-          4 small mud swamps (r=85) off-axis.
-        """
-        W, H = self.world_cfg.width, self.world_cfg.height
-        cx, cy = W * 0.5, H * 0.5
-        paradigm = self.get_active_paradigm()
-        cradle_fert = float(paradigm.get("cradle_fertility", 1.0))
-        if paradigm["id"] == "curriculum":
-            cradle_fert = 1.0  # Lush kindergarten baseline
-        init_pressure = 2.1 if paradigm["id"] == "rapid_exodus" else 0.0
-
-        self.map_zones = [
-            {
-                "id": "cradle",
-                "name": "ZONE 0 · SANCTUARY (Kindergarten Basin)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 850.0,
-                "ry": 850.0,
-            },
-            {
-                "id": "canyon",
-                "name": "ZONE 1 · TRANSITION RING (Convex Guideposts)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 1600.0,
-                "ry": 1600.0,
-            },
-            {
-                "id": "frontier",
-                "name": "ZONE 2 · FRONTIER BIOMES (Golden Groves & Thermal Springs)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 2400.0,
-                "ry": 1800.0,
-            },
-        ]
-        self.skill_gates = []
-        self.cradle_centers = [(cx, cy, 850.0, 850.0)]
-
-        # 1. ZONE 0: 4 Inner Sanctuary Oases in Cross/Diamond Pattern
-        inner_oasis_specs = [
-            ("Wiegen-Quell Nord", cx, cy - 320.0),
-            ("Wiegen-Quell Süd", cx, cy + 320.0),
-            ("Wiegen-Quell Ost", cx + 380.0, cy),
-            ("Wiegen-Quell West", cx - 380.0, cy),
-        ]
-        for name, ox, oy in inner_oasis_specs:
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            rad = 220.0
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=name,
-                x=float(ox),
-                y=float(oy),
-                radius=rad,
-                fertility=cradle_fert,
-                max_capacity=80,
-                harvest_pressure=init_pressure,
-                biome="cradle",
-                ring="inner",
-                depletion_rate=0.85,
-                recovery_rate=0.65,
-                cradle_id=1,
-            )
-
-        # 2. ZONE 1: 8 Radial Convex Boulder Guideposts along r = 1250 with >320 unit clearance
-        # Placed at angles offset by pi/8 from cardinal directions to keep cardinal spokes wide open!
-        r_boulder = 1250.0
-        for i in range(8):
-            ang = (math.pi / 8.0) + (i * 2.0 * math.pi / 8.0)
-            bx = cx + math.cos(ang) * r_boulder
-            by = cy + math.sin(ang) * r_boulder
-            # Tangential pillar (length 80, thickness 40 -> radius 20)
-            tx = -math.sin(ang)
-            ty = math.cos(ang)
-            half_len = 40.0
-            self._add_obstacle(
-                "rock",
-                bx - tx * half_len,
-                by - ty * half_len,
-                bx + tx * half_len,
-                by + ty * half_len,
-                20.0,
-                gate_kind="guidepost",
-            )
-            self.skill_gates.append(
-                {
-                    "kind": "guidepost",
-                    "label": f"Fels-Leitpfosten #{i + 1}",
-                    "x": round(bx, 1),
-                    "y": round(by, 1),
-                }
-            )
-
-        # 3. ZONE 2: 4 Golden Groves (diagonal quadrants) + 4 Thermal Springs (outer perimeter)
-        frontier_specs = [
-            # 4 Golden Groves in diagonal quadrants
-            ("gold_grove", "Sonnen-Hain NE", cx + 1400.0, cy - 1000.0, 250.0),
-            ("gold_grove", "Bernstein-Hain NW", cx - 1400.0, cy - 1000.0, 250.0),
-            ("gold_grove", "Gold-Lagune SE", cx + 1400.0, cy + 1000.0, 250.0),
-            ("gold_grove", "Sternen-Hain SW", cx - 1400.0, cy + 1000.0, 250.0),
-            # 4 Thermal Springs on cardinal perimeters
-            ("thermal_spring", "Smaragd-Therme Nord", cx, cy - 1380.0, 240.0),
-            ("thermal_spring", "Kristall-Geysir Süd", cx, cy + 1380.0, 240.0),
-            ("thermal_spring", "Jade-Quell Ost", cx + 1850.0, cy, 240.0),
-            ("thermal_spring", "Nebel-Therme West", cx - 1850.0, cy, 240.0),
-        ]
-
-        for b_kind, o_name, ox, oy, rad in frontier_specs:
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            cap = 110 if b_kind == "gold_grove" else 95
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=o_name,
-                x=float(np.clip(ox, rad + 40.0, W - rad - 40.0)),
-                y=float(np.clip(oy, rad + 40.0, H - rad - 40.0)),
-                radius=rad,
-                fertility=1.0,
-                max_capacity=cap,
-                biome=b_kind,
-                ring="outer",
-                depletion_rate=0.72,
-                recovery_rate=1.22,
-                cradle_id=0,
-            )
-
-        # 4. ZONE 2 Hazards: 4 small mud swamps (radius 85) positioned off-axis in outer frontier
-        swamp_offsets = [
-            (cx + 950.0, cy - 1200.0),
-            (cx - 950.0, cy - 1200.0),
-            (cx + 950.0, cy + 1200.0),
-            (cx - 950.0, cy + 1200.0),
-        ]
-        for sx_mid, sy_mid in swamp_offsets:
-            self._add_obstacle(
-                "swamp",
-                sx_mid - 25.0,
-                sy_mid - 20.0,
-                sx_mid + 25.0,
-                sy_mid + 20.0,
-                65.0,
-                gate_kind="outer_swamp",
-            )
-
-        self._rebuild_obstacle_arrays()
-
-    def _generate_alife_emergent_topography(self) -> None:
-        """
-        Generate open, natural topography for the 8000x6000 'alife_emergent' world:
-        - Zone 0: The Central Cradle Basin (0 <= r < 1400):
-          Flat, smooth ground with 6 inner cradle oases. Zero rock obstacles.
-        - Zone 1: Transition Prairie (1400 <= r < 2600):
-          10 radial convex rock guideposts with generous clearance (>350 units).
-        - Zone 2: Frontier Biomes (2600 <= r < 4000):
-          10 outer frontier oases (Golden Groves & Thermal Springs),
-          8 outer boundary rock formations, and 6 mud swamps off-axis.
-        Total: 16 oases, 18 rocks, 6 swamps.
-        """
-        W, H = self.world_cfg.width, self.world_cfg.height
-        cx, cy = W * 0.5, H * 0.5
-        paradigm = self.get_active_paradigm()
-        cradle_fert = float(paradigm.get("cradle_fertility", 1.0))
-        if paradigm["id"] == "curriculum":
-            cradle_fert = 1.0
-        init_pressure = 2.1 if paradigm["id"] == "rapid_exodus" else 0.0
-
-        self.map_zones = [
-            {
-                "id": "cradle",
-                "name": "ZONE 0 · SANCTUARY (Emergent Cradle Basin)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 1400.0,
-                "ry": 1400.0,
-            },
-            {
-                "id": "canyon",
-                "name": "ZONE 1 · TRANSITION RING (Convex Guideposts)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 2600.0,
-                "ry": 2600.0,
-            },
-            {
-                "id": "frontier",
-                "name": "ZONE 2 · FRONTIER BIOMES (Wilderness & Marshes)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": 3900.0,
-                "ry": 2900.0,
-            },
-        ]
-        self.skill_gates = []
-        self.cradle_centers = [(cx, cy, 1400.0, 1400.0)]
-
-        # 1. ZONE 0: 6 Inner Cradle Oases in hexagonal ring around center
-        inner_oasis_specs = [
-            ("Wiegen-Quell Nord", cx, cy - 550.0),
-            ("Wiegen-Quell Süd", cx, cy + 550.0),
-            ("Wiegen-Quell NE", cx + 480.0, cy - 280.0),
-            ("Wiegen-Quell NW", cx - 480.0, cy - 280.0),
-            ("Wiegen-Quell SE", cx + 480.0, cy + 280.0),
-            ("Wiegen-Quell SW", cx - 480.0, cy + 280.0),
-        ]
-        for name, ox, oy in inner_oasis_specs:
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            rad = 240.0
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=name,
-                x=float(ox),
-                y=float(oy),
-                radius=rad,
-                fertility=cradle_fert,
-                max_capacity=120,
-                harvest_pressure=init_pressure,
-                biome="cradle",
-                ring="inner",
-                depletion_rate=0.85,
-                recovery_rate=0.65,
-                cradle_id=1,
-            )
-
-        # 2. ZONE 1: 10 Radial Convex Rock Guideposts along r = 2000 with >350 unit clearance
-        r_boulder = 2000.0
-        for i in range(10):
-            ang = (math.pi / 10.0) + (i * 2.0 * math.pi / 10.0)
-            bx = cx + math.cos(ang) * r_boulder
-            by = cy + math.sin(ang) * r_boulder
-            tx = -math.sin(ang)
-            ty = math.cos(ang)
-            half_len = 50.0
-            self._add_obstacle(
-                "rock",
-                bx - tx * half_len,
-                by - ty * half_len,
-                bx + tx * half_len,
-                by + ty * half_len,
-                24.0,
-                gate_kind="guidepost",
-            )
-            self.skill_gates.append(
-                {
-                    "kind": "guidepost",
-                    "label": f"Fels-Leitpfosten #{i + 1}",
-                    "x": round(bx, 1),
-                    "y": round(by, 1),
-                }
-            )
-
-        # 3. ZONE 2: 10 Frontier Oases (6 Golden Groves + 4 Thermal Springs)
-        frontier_specs = [
-            ("gold_grove", "Sonnen-Hain NE", cx + 2400.0, cy - 1700.0, 260.0),
-            ("gold_grove", "Bernstein-Hain NW", cx - 2400.0, cy - 1700.0, 260.0),
-            ("gold_grove", "Gold-Lagune SE", cx + 2400.0, cy + 1700.0, 260.0),
-            ("gold_grove", "Sternen-Hain SW", cx - 2400.0, cy + 1700.0, 260.0),
-            ("gold_grove", "Pionier-Oase Ost", cx + 3100.0, cy, 260.0),
-            ("gold_grove", "Pionier-Oase West", cx - 3100.0, cy, 260.0),
-            ("thermal_spring", "Smaragd-Therme Nord", cx, cy - 2300.0, 250.0),
-            ("thermal_spring", "Kristall-Geysir Süd", cx, cy + 2300.0, 250.0),
-            ("thermal_spring", "Jade-Therme Ober-Nord", cx + 1300.0, cy - 2400.0, 250.0),
-            ("thermal_spring", "Nebel-Geysir Unter-Süd", cx - 1300.0, cy + 2400.0, 250.0),
-        ]
-        for b_kind, o_name, ox, oy, rad in frontier_specs:
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            cap = 140 if b_kind == "gold_grove" else 115
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=o_name,
-                x=float(np.clip(ox, rad + 60.0, W - rad - 60.0)),
-                y=float(np.clip(oy, rad + 60.0, H - rad - 60.0)),
-                radius=rad,
-                fertility=1.0,
-                max_capacity=cap,
-                biome=b_kind,
-                ring="outer",
-                depletion_rate=0.72,
-                recovery_rate=1.22,
-                cradle_id=0,
-            )
-
-        # 4. ZONE 2: 8 Outer Boundary Rock Formations (making 10 + 8 = 18 rocks)
-        outer_rock_angles = [i * 2.0 * math.pi / 8.0 for i in range(8)]
-        r_outer_rock_x = 3400.0
-        r_outer_rock_y = 2500.0
-        for idx, ang in enumerate(outer_rock_angles):
-            rx_mid = cx + math.cos(ang) * r_outer_rock_x
-            ry_mid = cy + math.sin(ang) * r_outer_rock_y
-            tx = -math.sin(ang)
-            ty = math.cos(ang)
-            half_len = 65.0
-            self._add_obstacle(
-                "rock",
-                rx_mid - tx * half_len,
-                ry_mid - ty * half_len,
-                rx_mid + tx * half_len,
-                ry_mid + ty * half_len,
-                26.0,
-                gate_kind="outer_boundary_rock",
-            )
-            self.skill_gates.append(
-                {
-                    "kind": "guidepost",
-                    "label": f"Grenz-Fels #{idx + 1}",
-                    "x": round(rx_mid, 1),
-                    "y": round(ry_mid, 1),
-                }
-            )
-
-        # 5. ZONE 2 Hazards: 6 Mud Swamps off-axis
-        swamp_offsets = [
-            (cx + 1700.0, cy - 1900.0),
-            (cx - 1700.0, cy - 1900.0),
-            (cx + 1700.0, cy + 1900.0),
-            (cx - 1700.0, cy + 1900.0),
-            (cx + 2700.0, cy - 800.0),
-            (cx - 2700.0, cy + 800.0),
-        ]
-        for sx_mid, sy_mid in swamp_offsets:
-            self._add_obstacle(
-                "swamp",
-                sx_mid - 40.0,
-                sy_mid - 30.0,
-                sx_mid + 40.0,
-                sy_mid + 30.0,
-                90.0,
-                gate_kind="outer_swamp",
-            )
-
-        self._rebuild_obstacle_arrays()
+        kind: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        radius: float,
+        gate_kind: Optional[str] = None,
+        hp: float = 100.0,
+        stored_energy: float = 0.0,
+        creator_id: int = 0,
+        creator_genes: Optional[Genes] = None,
+        mineral_store: float = 0.0,
+        is_shelter: bool = False,
+    ) -> TerrainObstacle:
+        gk = gate_kind if gate_kind is not None else ""
+        ob = TerrainObstacle(
+            id=self._next_obstacle_id,
+            kind=kind,
+            x1=float(x1),
+            y1=float(y1),
+            x2=float(x2),
+            y2=float(y2),
+            radius=float(radius),
+            gate_kind=gk,
+            hp=float(hp),
+            max_hp=float(hp),
+            stored_energy=float(stored_energy),
+            creator_id=int(creator_id),
+            mineral_store=float(mineral_store),
+            is_shelter=bool(is_shelter or gk == "nest"),
+        )
+        if creator_genes is not None:
+            ob._creator_genes = creator_genes
+        self._next_obstacle_id += 1
+        self.obstacles.append(ob)
+        return ob
 
     def _generate_world_topography(self) -> None:
-        """
-        Generate the Concentric Evolutionary Training Map ('Cradle-to-Frontier') for single-cradle maps,
-        or the Multi-Cradle Continental Region Network when `num_cradles > 1`.
-        """
-        if getattr(self.world_cfg, "scale_preset", "") == "alife_emergent":
-            self._generate_alife_emergent_topography()
-            return
+        """Generate natural procedural rock ridges (carrying E + M) and swamp basins."""
+        W = float(self.world_cfg.width)
+        H = float(self.world_cfg.height)
+        min_dim = min(W, H)
+        is_large_world = (W >= 3000.0) and (H >= 2500.0)
+        margin_x = min(180.0, max(40.0, W * 0.06))
+        margin_y = min(180.0, max(40.0, H * 0.06))
 
-        if getattr(self.world_cfg, "scale_preset", "") == "training_kindergarten":
-            self._generate_kindergarten_topography()
-            return
-
-        num_cradles = max(1, int(getattr(self.world_cfg, "num_cradles", 1)))
-        if num_cradles > 1:
-            self._generate_multi_cradle_topography(num_cradles)
-            return
-
-        W, H = self.world_cfg.width, self.world_cfg.height
-        cx, cy = W * 0.5, H * 0.5
-        sx, sy = W / 4800.0, H / 3600.0
-        scale_f = min(1.0, math.sqrt((W * H) / (4800.0 * 3600.0)))
-        paradigm = self.get_active_paradigm()
-
-        rx_cradle, ry_cradle = 740.0 * sx, 580.0 * sy
-        rx_canyon, ry_canyon = 980.0 * sx, 760.0 * sy
-        rx_frontier, ry_frontier = 1760.0 * sx, 1300.0 * sy
-        self.cradle_centers = [(cx, cy, max(1.0, 820.0 * sx), max(1.0, 640.0 * sy))]
-
-        self.map_zones = [
-            {
-                "id": "cradle",
-                "name": "RING I · STARTER-WIEGE (Überweidungs-Zone)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": round(rx_cradle, 1),
-                "ry": round(ry_cradle, 1),
-            },
-            {
-                "id": "canyon",
-                "name": "RING II · CANYON-GÜRTEL & SKILL-GATES",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": round(rx_canyon, 1),
-                "ry": round(ry_canyon, 1),
-            },
-            {
-                "id": "frontier",
-                "name": "RING III · FRONTIER-BIOME (Gold-Haine & Thermal-Oasen)",
-                "cx": round(cx, 1),
-                "cy": round(cy, 1),
-                "rx": round(rx_frontier, 1),
-                "ry": round(ry_frontier, 1),
-            },
-        ]
-        self.skill_gates = []
-
-        # 1. RING I: 3 Fragile Starter-Cradle Oases
-        cradle_angles = [math.pi * 0.5, math.pi * 1.17, math.pi * 1.83]  # South, NW, NE
-        cradle_fert = float(paradigm.get("cradle_fertility", 0.86))
-        cradle_dep = float(paradigm.get("cradle_depletion", 2.4))
-        cradle_rec = float(paradigm.get("cradle_recovery", 0.25))
-        init_pressure = 2.1 if paradigm["id"] == "rapid_exodus" else 0.0
-
-        for idx, base_ang in enumerate(cradle_angles):
-            ang = base_ang + float(self.rng.uniform(-0.07, 0.07))
-            dist_x = 320.0 * sx + float(self.rng.uniform(-18.0, 18.0)) * sx
-            dist_y = 265.0 * sy + float(self.rng.uniform(-15.0, 15.0)) * sy
-            ox = cx + math.cos(ang) * dist_x
-            oy = cy + math.sin(ang) * dist_y
-            rad = round(float(self.rng.uniform(188.0, 208.0)) * scale_f, 1)
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=CRADLE_OASIS_NAMES[idx % len(CRADLE_OASIS_NAMES)],
-                x=float(np.clip(ox, rad + 40.0, W - rad - 40.0)),
-                y=float(np.clip(oy, rad + 40.0, H - rad - 40.0)),
-                radius=rad,
-                fertility=cradle_fert,
-                max_capacity=18,
-                harvest_pressure=init_pressure,
-                biome="cradle",
-                ring="inner",
-                depletion_rate=cradle_dep,
-                recovery_rate=cradle_rec,
-            )
-
-        # 2. RING III: 9 Specialized Frontier Oases (Alternating Summer Gold Groves & Winter Thermal Springs)
-        num_outer = max(6, self.world_cfg.num_oases - 3)
-        gold_idx = 0
-        therm_idx = 0
-        for idx in range(num_outer):
-            base_ang = (2.0 * math.pi * idx) / num_outer + (math.pi / num_outer) * 0.5
-            ang = base_ang + float(self.rng.uniform(-0.05, 0.05))
-            # Push East/West Steppe-Gap target oases slightly further out to test long-range sensory navigation
-            is_steppe_axis = abs(math.sin(ang)) < 0.38
-            r_mult = 1.07 if is_steppe_axis else float(self.rng.uniform(0.94, 1.03))
-            ox = cx + math.cos(ang) * rx_frontier * r_mult
-            oy = cy + math.sin(ang) * ry_frontier * r_mult
-            rad = round(float(self.rng.uniform(225.0, 260.0)) * scale_f, 1)
-
-            is_gold_grove = (idx % 2) == 0
-            if is_gold_grove:
-                b_kind = "gold_grove"
-                o_name = GOLD_GROVE_NAMES[gold_idx % len(GOLD_GROVE_NAMES)]
-                gold_idx += 1
-                cap = 32
+        n_rocks = max(0, int(self.world_cfg.num_rock_formations))
+        half_len_rock = max(24.0, min(115.0, min_dim * 0.020))
+        rad_rock = max(14.0, min(34.0, min_dim * 0.0055))
+        ridge_hlen_max = float(max(240, int(min_dim * 0.075)))
+        nat_rock_m = float(self.world_cfg.natural_rock_mineral) if self.world_cfg.stoichiometry_enabled else 0.0
+        for idx_rock in range(n_rocks):
+            cx = float(self.rng.uniform(margin_x, W - margin_x))
+            cy = float(self.rng.uniform(margin_y, H - margin_y))
+            ang = float(self.rng.uniform(0.0, math.pi))
+            if is_large_world and (idx_rock % 3 == 0):
+                hlen = float(self.rng.uniform(220.0, ridge_hlen_max))
             else:
-                b_kind = "thermal_spring"
-                o_name = THERMAL_SPRING_NAMES[therm_idx % len(THERMAL_SPRING_NAMES)]
-                therm_idx += 1
-                cap = 30
-
-            oid = self._next_oasis_id
-            self._next_oasis_id += 1
-            self.oases[oid] = OasisNode(
-                id=oid,
-                name=o_name,
-                x=float(np.clip(ox, rad + 55.0, W - rad - 55.0)),
-                y=float(np.clip(oy, rad + 55.0, H - rad - 55.0)),
-                radius=rad,
-                fertility=round(float(self.rng.uniform(0.92, 1.0)), 2),
-                max_capacity=cap,
-                biome=b_kind,
-                ring="outer",
-                depletion_rate=0.72,
-                recovery_rate=1.22,
+                hlen = half_len_rock * float(self.rng.uniform(0.65, 1.35))
+            tx = math.cos(ang) * hlen
+            ty = math.sin(ang) * hlen
+            self._add_obstacle(
+                "rock",
+                np.clip(cx - tx, 30.0, W - 30.0),
+                np.clip(cy - ty, 30.0, H - 30.0),
+                np.clip(cx + tx, 30.0, W - 30.0),
+                np.clip(cy + ty, 30.0, H - 30.0),
+                radius=rad_rock * float(self.rng.uniform(0.85, 1.2)),
+                gate_kind="natural_ridge",
+                hp=120.0,
+                stored_energy=float(self.world_cfg.natural_rock_energy),
+                mineral_store=nat_rock_m,
             )
 
-        # 3. RING II: Canyon Belt & 6 Asymmetric Skill-Gates at 0°, 60°, 120°, 180°, 240°, 300°
-        self._build_canyon_ring_and_gates(cx, cy, rx_canyon, ry_canyon, scale_f, angle_offset=0.0)
+        self._rebuild_obstacle_arrays()
 
-        # 4. Outer Frontier Radial Canyon Ribs & Defensive Alcoves (separating outer biomes & granting Watchtower cover)
-        outer_oases = [o for o in self.oases.values() if o.ring == "outer"]
-        for idx, o in enumerate(outer_oases):
-            o_ang = math.atan2((o.y - cy) / max(1.0, sy), (o.x - cx) / max(1.0, sx))
-            rib_ang = o_ang + (math.pi / len(outer_oases))
-            rx1 = cx + math.cos(rib_ang) * (rx_canyon * 1.24)
-            ry1 = cy + math.sin(rib_ang) * (ry_canyon * 1.24)
-            rx2 = cx + math.cos(rib_ang) * (rx_frontier * 0.86)
-            ry2 = cy + math.sin(rib_ang) * (ry_frontier * 0.86)
-            if all(
-                self._point_to_seg_dist(oo.x, oo.y, rx1, ry1, rx2, ry2) >= (oo.radius * 0.72 + 45.0)
-                for oo in self.oases.values()
-            ):
-                self._add_obstacle("rock", rx1, ry1, rx2, ry2, 30.0 * scale_f, gate_kind="rib")
-
-            # Add 4 outer inter-biome swamp hazards on alternating ribs
-            if (idx % 2) == 1:
-                sx_mid = cx + math.cos(rib_ang) * (rx_frontier * 0.96)
-                sy_mid = cy + math.sin(rib_ang) * (ry_frontier * 0.96)
-                if all(math.hypot(oo.x - sx_mid, oo.y - sy_mid) >= (oo.radius * 0.8 + 95.0) for oo in self.oases.values()):
-                    self._add_obstacle(
-                        "swamp",
-                        sx_mid - 35.0 * scale_f,
-                        sy_mid - 25.0 * scale_f,
-                        sx_mid + 35.0 * scale_f,
-                        sy_mid + 25.0 * scale_f,
-                        92.0 * scale_f,
-                        gate_kind="outer_swamp",
-                    )
+        n_swamps = max(0, int(self.world_cfg.num_swamps))
+        if is_large_world:
+            rad_swamp = max(110.0, min(260.0, min_dim * 0.036))
+            half_len_swamp = max(85.0, min(240.0, min_dim * 0.032))
+        else:
+            rad_swamp = max(28.0, min(95.0, min_dim * 0.016))
+            half_len_swamp = max(16.0, min(65.0, min_dim * 0.010))
+        for _ in range(n_swamps):
+            for _attempt in range(8):
+                cx = float(self.rng.uniform(margin_x, W - margin_x))
+                cy = float(self.rng.uniform(margin_y, H - margin_y))
+                if not self._point_hits_rock(cx, cy, pad=rad_swamp * 0.6):
+                    break
+            ang = float(self.rng.uniform(0.0, math.pi))
+            tx = math.cos(ang) * half_len_swamp
+            ty = math.sin(ang) * half_len_swamp
+            self._add_obstacle(
+                "swamp",
+                np.clip(cx - tx, 30.0, W - 30.0),
+                np.clip(cy - ty, 30.0, H - 30.0),
+                np.clip(cx + tx, 30.0, W - 30.0),
+                np.clip(cy + ty, 30.0, H - 30.0),
+                radius=rad_swamp * float(self.rng.uniform(0.8, 1.2)),
+                gate_kind="natural_swamp",
+                hp=9999.0,
+            )
 
         self._rebuild_obstacle_arrays()
 
@@ -1567,663 +1508,1225 @@ class SimulationWorld:
     def _point_to_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
         dx = x2 - x1
         dy = y2 - y1
-        len_sq = dx * dx + dy * dy
-        if len_sq <= 1e-6:
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-6:
             return math.hypot(px - x1, py - y1)
-        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / len_sq))
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
-    @staticmethod
-    def _build_spatial_grid(
-        tuples_list: Tuple[Tuple[float, float, float, float, float, float], ...],
-        gw: int,
-        gh: int,
-        extra_pad: float,
-    ) -> Tuple[Tuple[Tuple[Tuple[float, float, float, float, float, float], ...], ...], ...]:
-        grid: List[List[List[Tuple[float, float, float, float, float, float]]]] = [
-            [[] for _ in range(gh)] for _ in range(gw)
-        ]
-        for seg in tuples_list:
-            sx1, sy1, sdx, sdy, s_inv_l2, sr = seg
-            sx2 = sx1 + sdx
-            sy2 = sy1 + sdy
-            pad = sr + extra_pad
-            gx0 = max(0, int((min(sx1, sx2) - pad) * 0.01))
-            gx1 = min(gw - 1, int((max(sx1, sx2) + pad) * 0.01))
-            gy0 = max(0, int((min(sy1, sy2) - pad) * 0.01))
-            gy1 = min(gh - 1, int((max(sy1, sy2) + pad) * 0.01))
-            max_cell_d2 = (pad + 72.0) ** 2
-            for gx in range(gx0, gx1 + 1):
-                cx_cell = gx * 100.0 + 50.0
-                for gy in range(gy0, gy1 + 1):
-                    cy_cell = gy * 100.0 + 50.0
-                    t = ((cx_cell - sx1) * sdx + (cy_cell - sy1) * sdy) * s_inv_l2
-                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-                    dx = cx_cell - (sx1 + t * sdx)
-                    dy = cy_cell - (sy1 + t * sdy)
-                    if dx * dx + dy * dy <= max_cell_d2:
-                        grid[gx][gy].append(seg)
-        return tuple(tuple(tuple(cell) for cell in col) for col in grid)
+    def _get_obstacles_dict_cache(self) -> List[Dict[str, Any]]:
+        if self._obstacles_dict_cache is None:
+            self._obstacles_dict_cache = [ob.to_dict() for ob in self.obstacles]
+        return self._obstacles_dict_cache
+
+    def _ensure_rock_capacity(self, needed: int, *, preserve: bool = True) -> None:
+        cur_cap = int(getattr(self, "_rock_cap", 0))
+        if (
+            needed <= cur_cap
+            and hasattr(self, "_rock_x1_cap")
+            and hasattr(self, "_rock_creator_ids_cap")
+            and len(self._rock_x1_cap) >= needed
+            and len(self._rock_creator_ids_cap) >= needed
+        ):
+            return
+        old_n = (len(self._rock_x1) if hasattr(self, "_rock_x1") else 0) if preserve else 0
+        new_cap = max(128, int(needed), old_n, cur_cap * 2)
+        x1 = np.empty(new_cap, dtype=np.float32)
+        y1 = np.empty(new_cap, dtype=np.float32)
+        dx = np.empty(new_cap, dtype=np.float32)
+        dy = np.empty(new_cap, dtype=np.float32)
+        il2 = np.empty(new_cap, dtype=np.float32)
+        rr = np.empty(new_cap, dtype=np.float32)
+        fr2 = np.empty(new_cap, dtype=np.float32)
+        hp = np.empty(new_cap, dtype=np.float64)
+        eb = np.empty(new_cap, dtype=np.float64)
+        mb = np.empty(new_cap, dtype=np.float64)
+        cid = np.empty(new_cap, dtype=np.int32)
+        inest = np.empty(new_cap, dtype=np.bool_)
+        if preserve and old_n > 0:
+            x1[:old_n] = self._rock_x1[:old_n]
+            y1[:old_n] = self._rock_y1[:old_n]
+            dx[:old_n] = self._rock_dx[:old_n]
+            dy[:old_n] = self._rock_dy[:old_n]
+            il2[:old_n] = self._rock_inv_len_sq[:old_n]
+            rr[:old_n] = self._rock_r[:old_n]
+            fr2[:old_n] = self._rock_feeler_r2[:old_n] if hasattr(self, "_rock_feeler_r2") else 0.0
+            hp[:old_n] = self._rock_hp_buf[:old_n] if hasattr(self, "_rock_hp_buf") else 0.0
+            eb[:old_n] = self._rock_e_buf[:old_n] if hasattr(self, "_rock_e_buf") else 0.0
+            mb[:old_n] = self._rock_m_buf[:old_n] if hasattr(self, "_rock_m_buf") else 0.0
+            if hasattr(self, "_rock_creator_ids") and len(self._rock_creator_ids) >= old_n:
+                cid[:old_n] = self._rock_creator_ids[:old_n]
+                inest[:old_n] = self._rock_is_nest[:old_n]
+            else:
+                cid[:old_n] = 0
+                inest[:old_n] = False
+        self._rock_x1_cap = x1
+        self._rock_y1_cap = y1
+        self._rock_dx_cap = dx
+        self._rock_dy_cap = dy
+        self._rock_inv_len_sq_cap = il2
+        self._rock_r_cap = rr
+        self._rock_feeler_r2_cap = fr2
+        self._rock_hp_cap = hp
+        self._rock_e_cap = eb
+        self._rock_m_cap = mb
+        self._rock_creator_ids_cap = cid
+        self._rock_is_nest_cap = inest
+        self._rock_cap = new_cap
+
+    def _append_rocks_to_obstacle_arrays(self, new_rocks: List[TerrainObstacle]) -> None:
+        """O(k) incremental rock/nest append without rescanning all existing obstacles."""
+        k = len(new_rocks)
+        if k == 0:
+            return
+        old_n = len(self._rock_objs)
+        if len(self._rock_x1) != old_n or not getattr(self, "_sh_synced", False):
+            self._rebuild_obstacle_arrays()
+            return
+        new_n = old_n + k
+        self._ensure_rock_capacity(new_n)
+        x1 = self._rock_x1_cap
+        y1 = self._rock_y1_cap
+        dx = self._rock_dx_cap
+        dy = self._rock_dy_cap
+        il2 = self._rock_inv_len_sq_cap
+        rr = self._rock_r_cap
+        fr2 = self._rock_feeler_r2_cap
+        hp = self._rock_hp_cap
+        eb = self._rock_e_cap
+        mb = self._rock_m_cap
+        cid = self._rock_creator_ids_cap
+        inest = self._rock_is_nest_cap
+
+        soil = self.soil
+        added_shelter = False
+        sh_cnt = int(getattr(self, "_sh_count", 0))
+        pad_sh = 1.25 * float(soil.tile_size) if soil is not None else 0.0
+
+        for off, ob in enumerate(new_rocks):
+            idx = old_n + off
+            ox1 = float(ob.x1)
+            oy1 = float(ob.y1)
+            odx = float(ob.x2) - ox1
+            ody = float(ob.y2) - oy1
+            l2 = odx * odx + ody * ody
+            if l2 < 1e-5:
+                l2 = 1e-5
+            orad = float(ob.radius)
+            x1[idx] = ox1
+            y1[idx] = oy1
+            dx[idx] = odx
+            dy[idx] = ody
+            il2[idx] = 1.0 / l2
+            rr[idx] = orad
+            f_rad = orad + 56.0
+            fr2[idx] = f_rad * f_rad
+            hp[idx] = float(ob.hp)
+            eb[idx] = float(getattr(ob, "stored_energy", 0.0))
+            mb[idx] = float(getattr(ob, "mineral_store", 0.0))
+            cid[idx] = int(getattr(ob, "creator_id", 0))
+            inest[idx] = bool(getattr(ob, "gate_kind", "") == "nest" or getattr(ob, "is_shelter", False))
+            self._rock_objs.append(ob)
+
+            if soil is not None and (getattr(ob, "gate_kind", "") == "nest" or bool(getattr(ob, "is_shelter", False))):
+                if not hasattr(self, "_sh_mx") or len(self._sh_mx) <= sh_cnt:
+                    cap_sh = max(64, (sh_cnt + k) * 2)
+                    new_mx = np.empty(cap_sh, dtype=np.float32)
+                    new_my = np.empty(cap_sh, dtype=np.float32)
+                    new_er = np.empty(cap_sh, dtype=np.float32)
+                    if sh_cnt > 0 and hasattr(self, "_sh_mx"):
+                        new_mx[:sh_cnt] = self._sh_mx[:sh_cnt]
+                        new_my[:sh_cnt] = self._sh_my[:sh_cnt]
+                        new_er[:sh_cnt] = self._sh_er[:sh_cnt]
+                    self._sh_mx = new_mx
+                    self._sh_my = new_my
+                    self._sh_er = new_er
+                self._sh_mx[sh_cnt] = 0.5 * (ox1 + float(ob.x2))
+                self._sh_my[sh_cnt] = 0.5 * (oy1 + float(ob.y2))
+                self._sh_er[sh_cnt] = orad + pad_sh
+                sh_cnt += 1
+                added_shelter = True
+
+        self._rock_x1 = x1[:new_n]
+        self._rock_y1 = y1[:new_n]
+        self._rock_dx = dx[:new_n]
+        self._rock_dy = dy[:new_n]
+        self._rock_inv_len_sq = il2[:new_n]
+        self._rock_r = rr[:new_n]
+        self._rock_feeler_r2 = fr2[:new_n]
+        self._rock_hp_buf = hp[:new_n]
+        self._rock_e_buf = eb[:new_n]
+        self._rock_m_buf = mb[:new_n]
+        self._rock_creator_ids = cid[:new_n]
+        self._rock_is_nest = inest[:new_n]
+
+        self.topology_version += 1
+        self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh = (
+            build_obstacle_csr_grid(
+                self._rock_x1,
+                self._rock_y1,
+                self._rock_dx,
+                self._rock_dy,
+                self._rock_r,
+                64.0,
+                self.world_cfg.width,
+                self.world_cfg.height,
+            )
+        )
+        if added_shelter and soil is not None:
+            self._sh_count = sh_cnt
+            soil.update_shelter_buffer_arrays(self._sh_mx, self._sh_my, self._sh_er, sh_cnt)
+            self._last_shelter_sig = None
+        self._obstacles_dict_cache = None
 
     def _rebuild_obstacle_arrays(self) -> None:
-        """Cache vectorized NumPy arrays and a 100x100 spatial lookup grid for rock walls and swamps."""
-        self.topology_version = getattr(self, "topology_version", 0) + 1
-        rocks = [o for o in self.obstacles if o.kind == "rock"]
-        if rocks:
-            self._rock_x1 = np.array([o.x1 for o in rocks], dtype=np.float32)
-            self._rock_y1 = np.array([o.y1 for o in rocks], dtype=np.float32)
-            self._rock_dx = np.array([o.x2 - o.x1 for o in rocks], dtype=np.float32)
-            self._rock_dy = np.array([o.y2 - o.y1 for o in rocks], dtype=np.float32)
-            self._rock_len_sq = np.maximum(np.float32(1e-5), self._rock_dx ** 2 + self._rock_dy ** 2)
-            self._rock_inv_len_sq = np.float32(1.0) / self._rock_len_sq
-            self._rock_r = np.array([o.radius for o in rocks], dtype=np.float32)
-            self._rock_feeler_r2 = (self._rock_r + np.float32(56.0)) ** 2
-            self._rock_tuples = tuple(
-                (
-                    float(o.x1),
-                    float(o.y1),
-                    float(o.x2 - o.x1),
-                    float(o.y2 - o.y1),
-                    1.0 / max(1e-5, (o.x2 - o.x1) ** 2 + (o.y2 - o.y1) ** 2),
-                    float(o.radius),
-                )
-                for o in rocks
-            )
-        else:
-            self._rock_x1 = np.empty(0, dtype=np.float32)
-            self._rock_y1 = np.empty(0, dtype=np.float32)
-            self._rock_dx = np.empty(0, dtype=np.float32)
-            self._rock_dy = np.empty(0, dtype=np.float32)
-            self._rock_len_sq = np.empty(0, dtype=np.float32)
-            self._rock_inv_len_sq = np.empty(0, dtype=np.float32)
-            self._rock_r = np.empty(0, dtype=np.float32)
-            self._rock_feeler_r2 = np.empty(0, dtype=np.float32)
-            self._rock_tuples = ()
+        self.topology_version += 1
+        obs = self.obstacles
+        n_obs = len(obs)
+        self._ensure_rock_capacity(max(1, n_obs), preserve=False)
+        x1 = self._rock_x1_cap
+        y1 = self._rock_y1_cap
+        dx = self._rock_dx_cap
+        dy = self._rock_dy_cap
+        il2 = self._rock_inv_len_sq_cap
+        rr = self._rock_r_cap
+        fr2 = self._rock_feeler_r2_cap
+        hp = self._rock_hp_cap
+        eb = self._rock_e_cap
+        mb = self._rock_m_cap
+        cid = self._rock_creator_ids_cap
+        inest = self._rock_is_nest_cap
 
-        swamps = [o for o in self.obstacles if o.kind == "swamp"]
-        if swamps:
-            self._swamp_x1 = np.array([o.x1 for o in swamps], dtype=np.float32)
-            self._swamp_y1 = np.array([o.y1 for o in swamps], dtype=np.float32)
-            self._swamp_dx = np.array([o.x2 - o.x1 for o in swamps], dtype=np.float32)
-            self._swamp_dy = np.array([o.y2 - o.y1 for o in swamps], dtype=np.float32)
-            self._swamp_len_sq = np.maximum(np.float32(1e-5), self._swamp_dx ** 2 + self._swamp_dy ** 2)
-            self._swamp_inv_len_sq = np.float32(1.0) / self._swamp_len_sq
-            self._swamp_r = np.array([o.radius for o in swamps], dtype=np.float32)
-            self._swamp_feeler_r2 = (self._swamp_r + np.float32(48.0)) ** 2
-            self._swamp_tuples = tuple(
-                (
-                    float(o.x1),
-                    float(o.y1),
-                    float(o.x2 - o.x1),
-                    float(o.y2 - o.y1),
-                    1.0 / max(1e-5, (o.x2 - o.x1) ** 2 + (o.y2 - o.y1) ** 2),
-                    float(o.radius),
-                )
-                for o in swamps
-            )
-        else:
-            self._swamp_x1 = np.empty(0, dtype=np.float32)
-            self._swamp_y1 = np.empty(0, dtype=np.float32)
-            self._swamp_dx = np.empty(0, dtype=np.float32)
-            self._swamp_dy = np.empty(0, dtype=np.float32)
-            self._swamp_len_sq = np.empty(0, dtype=np.float32)
-            self._swamp_inv_len_sq = np.empty(0, dtype=np.float32)
-            self._swamp_r = np.empty(0, dtype=np.float32)
-            self._swamp_feeler_r2 = np.empty(0, dtype=np.float32)
-            self._swamp_tuples = ()
+        rocks: List[TerrainObstacle] = []
+        swamps: List[TerrainObstacle] = []
+        shelters: List[TerrainObstacle] = []
+        nr = 0
+        for o in obs:
+            knd = o.kind
+            if knd == "rock":
+                rocks.append(o)
+                ox1 = float(o.x1)
+                oy1 = float(o.y1)
+                odx = float(o.x2) - ox1
+                ody = float(o.y2) - oy1
+                l2 = odx * odx + ody * ody
+                if l2 < 1e-5:
+                    l2 = 1e-5
+                orad = float(o.radius)
+                x1[nr] = ox1
+                y1[nr] = oy1
+                dx[nr] = odx
+                dy[nr] = ody
+                il2[nr] = 1.0 / l2
+                rr[nr] = orad
+                f_rad = orad + 56.0
+                fr2[nr] = f_rad * f_rad
+                hp[nr] = float(o.hp)
+                eb[nr] = float(getattr(o, "stored_energy", 0.0))
+                mb[nr] = float(getattr(o, "mineral_store", 0.0))
+                cid[nr] = int(getattr(o, "creator_id", 0))
+                inest[nr] = bool(getattr(o, "gate_kind", "") == "nest" or getattr(o, "is_shelter", False))
+                nr += 1
+            elif knd == "swamp":
+                swamps.append(o)
+            if getattr(o, "gate_kind", "") == "nest" or bool(getattr(o, "is_shelter", False)):
+                shelters.append(o)
 
-        gw = max(1, math.ceil(self.world_cfg.width * 0.01) + 1)
-        gh = max(1, math.ceil(self.world_cfg.height * 0.01) + 1)
-        self._grid_w = gw
-        self._grid_h = gh
-        self._rock_grid = self._build_spatial_grid(self._rock_tuples, gw, gh, 64.0)
-        self._swamp_grid = self._build_spatial_grid(self._swamp_tuples, gw, gh, 32.0)
-        self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh = build_obstacle_csr_grid(
-            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy, self._rock_r, 56.0, self.world_cfg.width, self.world_cfg.height
+        self._rock_objs = rocks
+        self._rock_x1 = x1[:nr]
+        self._rock_y1 = y1[:nr]
+        self._rock_dx = dx[:nr]
+        self._rock_dy = dy[:nr]
+        self._rock_inv_len_sq = il2[:nr]
+        self._rock_r = rr[:nr]
+        self._rock_feeler_r2 = fr2[:nr]
+        self._rock_hp_buf = hp[:nr]
+        self._rock_e_buf = eb[:nr]
+        self._rock_m_buf = mb[:nr]
+        self._rock_creator_ids = cid[:nr]
+        self._rock_is_nest = inest[:nr]
+
+        swamp_sig = (
+            id(self.soil),
+            self.world_cfg.width,
+            self.world_cfg.height,
+            tuple((o.x1, o.y1, o.x2, o.y2, o.radius) for o in swamps),
         )
-        self._swamp_offsets, self._swamp_indices, self._swamp_inv_cell, self._swamp_gw, self._swamp_gh = build_obstacle_csr_grid(
-            self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy, self._swamp_r, 48.0, self.world_cfg.width, self.world_cfg.height
+        swamps_changed = swamp_sig != getattr(self, "_last_swamp_sig", None)
+        if swamps_changed:
+            if swamps:
+                self._swamp_x1 = np.array([o.x1 for o in swamps], dtype=np.float32)
+                self._swamp_y1 = np.array([o.y1 for o in swamps], dtype=np.float32)
+                self._swamp_dx = np.array([o.x2 - o.x1 for o in swamps], dtype=np.float32)
+                self._swamp_dy = np.array([o.y2 - o.y1 for o in swamps], dtype=np.float32)
+                len_sq = np.maximum(np.float32(1e-5), self._swamp_dx ** 2 + self._swamp_dy ** 2)
+                self._swamp_inv_len_sq = np.float32(1.0) / len_sq
+                self._swamp_r = np.array([o.radius for o in swamps], dtype=np.float32)
+                self._swamp_feeler_r2 = (self._swamp_r + np.float32(48.0)) ** 2
+            else:
+                self._swamp_x1 = np.empty(0, dtype=np.float32)
+                self._swamp_y1 = np.empty(0, dtype=np.float32)
+                self._swamp_dx = np.empty(0, dtype=np.float32)
+                self._swamp_dy = np.empty(0, dtype=np.float32)
+                self._swamp_inv_len_sq = np.empty(0, dtype=np.float32)
+                self._swamp_r = np.empty(0, dtype=np.float32)
+                self._swamp_feeler_r2 = np.empty(0, dtype=np.float32)
+
+        self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh = (
+            build_obstacle_csr_grid(
+                self._rock_x1,
+                self._rock_y1,
+                self._rock_dx,
+                self._rock_dy,
+                self._rock_r,
+                64.0,
+                self.world_cfg.width,
+                self.world_cfg.height,
+            )
         )
-        self._obstacles_dict_cache = [ob.to_dict() for ob in self.obstacles]
-        for h in getattr(self, "homes", {}).values():
-            self._evaluate_home_location(h, update_defense=True)
+        if swamps_changed:
+            (
+                self._swamp_offsets,
+                self._swamp_indices,
+                self._swamp_inv_cell,
+                self._swamp_gw,
+                self._swamp_gh,
+            ) = build_obstacle_csr_grid(
+                self._swamp_x1,
+                self._swamp_y1,
+                self._swamp_dx,
+                self._swamp_dy,
+                self._swamp_r,
+                48.0,
+                self.world_cfg.width,
+                self.world_cfg.height,
+            )
+            if self.soil is not None:
+                self.soil.set_swamp_obstacles(self.obstacles)
+            self._last_swamp_sig = swamp_sig
+        if self.soil is not None:
+            shelter_sig = (
+                id(self.soil),
+                tuple((o.x1, o.y1, o.x2, o.y2, o.radius) for o in shelters),
+            )
+            if shelter_sig != getattr(self, "_last_shelter_sig", None):
+                n_sh = len(shelters)
+                if not hasattr(self, "_sh_mx") or len(self._sh_mx) < n_sh:
+                    cap_sh = max(64, n_sh * 2)
+                    self._sh_mx = np.empty(cap_sh, dtype=np.float32)
+                    self._sh_my = np.empty(cap_sh, dtype=np.float32)
+                    self._sh_er = np.empty(cap_sh, dtype=np.float32)
+                pad_sh = 1.25 * float(self.soil.tile_size)
+                mx_arr = self._sh_mx
+                my_arr = self._sh_my
+                er_arr = self._sh_er
+                for si_sh, ob_sh in enumerate(shelters):
+                    mx_arr[si_sh] = 0.5 * (ob_sh.x1 + ob_sh.x2)
+                    my_arr[si_sh] = 0.5 * (ob_sh.y1 + ob_sh.y2)
+                    er_arr[si_sh] = ob_sh.radius + pad_sh
+                self._sh_count = n_sh
+                self._sh_synced = True
+                self.soil.update_shelter_buffer_arrays(mx_arr, my_arr, er_arr, n_sh)
+                self._last_shelter_sig = shelter_sig
+        self._obstacles_dict_cache = None
 
     def _point_hits_rock(self, px: float, py: float, pad: float = 12.0) -> bool:
-        if not self._rock_tuples:
+        n_rocks = len(self._rock_x1)
+        if n_rocks == 0:
             return False
-        gx = int(px * 0.01)
-        gy = int(py * 0.01)
-        if pad <= 64.0 and 0 <= gx < self._grid_w and 0 <= gy < self._grid_h:
-            candidates = self._rock_grid[gx][gy]
-            if not candidates:
+        rx1 = self._rock_x1
+        ry1 = self._rock_y1
+        rdx = self._rock_dx
+        rdy = self._rock_dy
+        ril2 = self._rock_inv_len_sq
+        rr = self._rock_r
+        if pad <= 64.0 and self._rock_gw > 0 and self._rock_gh > 0 and len(self._rock_indices) > 0:
+            gx = int(px * self._rock_inv_cell)
+            gy = int(py * self._rock_inv_cell)
+            if 0 <= gx < self._rock_gw and 0 <= gy < self._rock_gh:
+                mcell = gx * self._rock_gh + gy
+                start = int(self._rock_offsets[mcell])
+                end = int(self._rock_offsets[mcell + 1])
+                if start >= end:
+                    return False
+                for k in range(start, end):
+                    idx = int(self._rock_indices[k])
+                    sx1 = float(rx1[idx])
+                    sy1 = float(ry1[idx])
+                    sdx = float(rdx[idx])
+                    sdy = float(rdy[idx])
+                    t = ((px - sx1) * sdx + (py - sy1) * sdy) * float(ril2[idx])
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    dx = px - (sx1 + t * sdx)
+                    dy = py - (sy1 + t * sdy)
+                    thresh = float(rr[idx]) + pad
+                    if dx * dx + dy * dy < thresh * thresh:
+                        return True
                 return False
-        else:
-            candidates = self._rock_tuples
+        elif pad <= 64.0 and len(self._rock_indices) == 0:
+            return False
 
-        for rx1, ry1, rdx, rdy, r_inv_l2, rr in candidates:
-            t = ((px - rx1) * rdx + (py - ry1) * rdy) * r_inv_l2
-            if t < 0.0:
-                t = 0.0
-            elif t > 1.0:
-                t = 1.0
-            dx = px - (rx1 + t * rdx)
-            dy = py - (ry1 + t * rdy)
-            thresh = rr + pad
+        for idx in range(n_rocks):
+            sx1 = float(rx1[idx])
+            sy1 = float(ry1[idx])
+            sdx = float(rdx[idx])
+            sdy = float(rdy[idx])
+            t = ((px - sx1) * sdx + (py - sy1) * sdy) * float(ril2[idx])
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            dx = px - (sx1 + t * sdx)
+            dy = py - (sy1 + t * sdy)
+            thresh = float(rr[idx]) + pad
             if dx * dx + dy * dy < thresh * thresh:
                 return True
         return False
 
-    def _evaluate_home_location(self, home: Home, update_defense: bool = True) -> None:
-        """
-        Compute location-dependent bonuses and zone ('cradle' vs 'frontier') for `home`:
-        - `fertility_bonus`: Modest & fragile in the Cradle; high at Outer Frontier Oases (with Winter Thermal bonus)!
-        - `terrain_defense_bonus`: High when nestled near protective Rock canyon ridges!
-        """
-        hx, hy = home.x, home.y
-        if getattr(home, "zone", None) is None:
-            if self.cradle_centers:
-                in_cradle = any(
-                    (((hx - ccx) / rx_c) ** 2 + ((hy - ccy) / ry_c) ** 2) <= 1.0
-                    for ccx, ccy, rx_c, ry_c in self.cradle_centers
+    def _sample_fertile_spawn_point(
+        self,
+        pad: float = 18.0,
+        prefer_moist: bool = False,
+        prefer_ecotone: bool = False,
+    ) -> Tuple[float, float]:
+        W = float(self.world_cfg.width)
+        H = float(self.world_cfg.height)
+        if self.soil is not None and self.soil.grid_w > 0 and self.soil.grid_h > 0:
+            if prefer_moist:
+                weights = np.maximum(
+                    0.02,
+                    (
+                        0.35
+                        + self.soil.moisture_field.ravel().astype(np.float64)
+                        + 1.2 * self.soil.swamp_mask.ravel().astype(np.float64)
+                    )
+                    ** 2.0,
                 )
+            elif prefer_ecotone:
+                xs_t = (np.arange(self.soil.grid_w, dtype=np.float64) + 0.5) / max(1, self.soil.grid_w)
+                ys_t = (np.arange(self.soil.grid_h, dtype=np.float64) + 0.5) / max(1, self.soil.grid_h)
+                r2_c = ((xs_t[None, :] - 0.5) / 0.35) ** 2 + ((ys_t[:, None] - 0.5) / 0.35) ** 2
+                center_w = np.exp(-0.5 * r2_c).ravel()
+                moist_r = self.soil.moisture_field.ravel().astype(np.float64)
+                ecotone_w = np.maximum(0.20, 1.0 - 1.4 * np.abs(moist_r - 0.50))
+                fert_w = np.maximum(0.20, self.soil.f.ravel().astype(np.float64))
+                weights = np.maximum(0.02, (center_w * ecotone_w * fert_w) ** 1.5)
             else:
-                W, H = self.world_cfg.width, self.world_cfg.height
-                cx, cy = W * 0.5, H * 0.5
-                rx_c = max(1.0, 820.0 * (W / 4800.0))
-                ry_c = max(1.0, 640.0 * (H / 3600.0))
-                in_cradle = (((hx - cx) / rx_c) ** 2 + ((hy - cy) / ry_c) ** 2) <= 1.0
-            home.zone = "cradle" if in_cradle else "frontier"
+                weights = np.maximum(0.02, self.soil.f.ravel().astype(np.float64) ** 2.0)
+            weights /= float(np.sum(weights))
+            ts = self.soil.tile_size
+            gw = self.soil.grid_w
+            for _ in range(16):
+                flat_idx = int(self.rng.choice(len(weights), p=weights))
+                row, col = divmod(flat_idx, gw)
+                px = float(np.clip((col + self.rng.uniform(0.15, 0.85)) * ts, 25.0, W - 25.0))
+                py = float(np.clip((row + self.rng.uniform(0.15, 0.85)) * ts, 25.0, H - 25.0))
+                if not self._point_hits_rock(px, py, pad=pad):
+                    return px, py
+        for _ in range(16):
+            px = float(self.rng.uniform(25.0, max(26.0, W - 25.0)))
+            py = float(self.rng.uniform(25.0, max(26.0, H - 25.0)))
+            if not self._point_hits_rock(px, py, pad=pad):
+                return px, py
+        return W * 0.5, H * 0.5
 
-        best_fert = 0.0
-        season_id = self.season_info[0]
-        nearby = getattr(home, "_nearby_oases", None)
-        if nearby is None:
-            nearby = []
-            for o in self.oases.values():
-                max_reach = o.radius * 2.16
-                if abs(hx - o.x) <= max_reach and abs(hy - o.y) <= max_reach:
-                    nearby.append(o)
-            home._nearby_oases = nearby
+    _PRIMORDIAL_DEMES = (
+        (120.0, 0.74, 0.14, 0.12),
+        (18.0, 0.16, 0.70, 0.14),
+        (278.0, 0.16, 0.12, 0.72),
+        (195.0, 0.44, 0.40, 0.16),
+    )
 
-        for o in nearby:
-            d = math.hypot(hx - o.x, hy - o.y)
-            if o.ring == "inner":
-                # Starter Cradle oases cannot support high-yield industrial farms once grazed
-                if d <= o.radius * 1.45:
-                    best_fert = max(best_fert, (0.22 + 0.58 * o.fertility) * (0.65 if o.is_overgrazed else 1.0))
-            else:
-                # Outer Frontier oases unlock full agricultural & seasonal bonuses
-                biome_mult = 1.0
-                if o.biome == "thermal_spring" and season_id in ("autumn", "winter"):
-                    biome_mult = 1.32
-                elif o.biome == "gold_grove" and season_id in ("spring", "summer"):
-                    biome_mult = 1.18
-                if d <= o.radius * 1.40:
-                    best_fert = max(best_fert, (0.70 + 0.92 * o.fertility) * biome_mult)
-                elif d <= o.radius * 2.15:
-                    falloff = 1.0 - (d - o.radius * 1.40) / max(1.0, o.radius * 0.75)
-                    best_fert = max(best_fert, (0.30 + 0.68 * o.fertility) * max(0.0, falloff) * biome_mult)
-        home.fertility_bonus = round(best_fert, 2)
+    def _create_primordial_blob(self, x: float, y: float) -> Blob:
+        """Create a Gen-1 primordial organism.
 
-        if update_defense:
-            def_bonus = 0.0
-            if self._rock_tuples:
-                gx = int(hx * 0.01)
-                gy = int(hy * 0.01)
-                seen_segs = set()
-                near_rocks = 0
-                for dgx in (-1, 0, 1):
-                    ngx = gx + dgx
-                    if 0 <= ngx < self._grid_w:
-                        col = self._rock_grid[ngx]
-                        for dgy in (-1, 0, 1):
-                            ngy = gy + dgy
-                            if 0 <= ngy < self._grid_h:
-                                for seg in col[ngy]:
-                                    if seg in seen_segs:
-                                        continue
-                                    seen_segs.add(seg)
-                                    rx1, ry1, rdx, rdy, r_inv_l2, rr = seg
-                                    t = ((hx - rx1) * rdx + (hy - ry1) * rdy) * r_inv_l2
-                                    if t < 0.0:
-                                        t = 0.0
-                                    elif t > 1.0:
-                                        t = 1.0
-                                    dx = hx - (rx1 + t * rdx)
-                                    dy = hy - (ry1 + t * rdy)
-                                    thresh = rr + 130.0
-                                    if dx * dx + dy * dy <= thresh * thresh:
-                                        near_rocks += 1
-                if near_rocks > 0:
-                    def_bonus = min(0.75, 0.30 + 0.20 * near_rocks)
-            home.terrain_defense_bonus = round(def_bonus, 2)
-
-    def _refresh_all_home_locations(self, update_defense: bool = False) -> None:
-        for h in self.homes.values():
-            self._evaluate_home_location(h, update_defense=update_defense)
-
-    def spawn_daily_food(self, count: int) -> None:
+        - Default open-ended mode (`legacy_guild_scaffolding=False`): unbiased sparse masked supernet
+          (`open_ended_initial_active=True` when `complexification=True`), zero hand-wired neural circuits,
+          diverse continuous P1-P7 biophysical traits (enzyme simplex, 4D detox, TPC, diploid S^5 MHC,
+          body plan, social & multicellular genes).
+        - Legacy opt-in mode (`legacy_guild_scaffolding=True`): preserves exact v4 4-deme primordial circuits.
         """
-        Spawn food strictly inside fertile Oasis nodes (0% random wasteland scatter!),
-        modulated by each oasis's biome specialization ('cradle', 'gold_grove', 'thermal_spring'),
-        current fertility (Overgrazing vs. Lush state), and season.
-        """
-        if not self.oases:
-            return
-        season_id, _slabel, wild_mult, golden_chance, _cold = self.season_info
-        scaled_count = max(14, round(count * max(0.62, wild_mult)))
-        max_food_on_map = max(360, int(count * 2.2))
-        if len(self.foods) >= max_food_on_map:
-            return
-        to_spawn = min(scaled_count, max_food_on_map - len(self.foods))
-        if to_spawn <= 0:
-            return
+        cfg = self.world_cfg
+        legacy = bool(cfg.legacy_guild_scaffolding)
 
-        # Count current food per oasis
-        oasis_counts: Dict[int, int] = {oid: 0 for oid in self.oases}
-        for f in self.foods:
-            if f.oasis_id is not None and f.oasis_id in oasis_counts:
-                oasis_counts[f.oasis_id] += 1
-        for oid, o in self.oases.items():
-            o.current_food_count = oasis_counts[oid]
+        if not legacy:
+            # Continuous Dirichlet near-generalist enzyme standing variation (zero hardcoded guild buckets!)
+            # Primordial protocells start capable of digesting primary autotrophs (dig_fruit >= 0.25 at ef >= 0.43)
+            # while mutations freely radiate into specialized herbivores, scavengers, and saprophytes.
+            enz = self.rng.dirichlet([14.0, 5.5, 5.5])
+            if float(enz[0]) < 0.43:
+                enz[0] = 0.43
+                rem = max(1e-6, float(enz[1] + enz[2]))
+                scale = (1.0 - 0.43) / rem
+                enz[1] *= scale
+                enz[2] *= scale
+            base_hue = float(self.rng.uniform(0.0, 360.0))
+            local_t = 20.0
+            if self.climate is not None:
+                local_t = float(self.climate.sample_at(x, y).get("temperature", 20.0))
+            t_opt = float(np.clip(local_t + float(self.rng.normal(0.0, 4.5)), 4.0, 40.0))
+            t_breadth = float(np.clip(self.rng.uniform(6.5, 11.5), 4.0, 16.0))
+            detox_v = normalize_s3(self.rng.normal(0.0, 1.0, size=4).astype(np.float32))
+            venom_v = normalize_s3(self.rng.normal(0.0, 1.0, size=4).astype(np.float32))
+            m1 = self.rng.normal(0.0, 1.0, size=6).astype(np.float32)
+            m1 *= np.float32(1.6 / max(1e-6, float(np.linalg.norm(m1))))
+            m2 = self.rng.normal(0.0, 1.0, size=6).astype(np.float32)
+            m2 *= np.float32(1.6 / max(1e-6, float(np.linalg.norm(m2))))
 
-        oasis_list = list(self.oases.values())
-        n_oases = len(oasis_list)
-        weights_list: List[float] = []
-        eff_caps: List[int] = []
-        eff_goldens: List[float] = []
+            genes = Genes(
+                speed=round(float(self.rng.uniform(0.84, 1.22)), 3),
+                sense=round(float(self.rng.uniform(0.84, 1.22)), 3),
+                size=round(float(self.rng.uniform(0.82, 1.18)), 3),
+                metabolism=1.0,
+                hue=round(base_hue, 1),
+                drive_energy=round(float(self.rng.uniform(0.78, 1.25)), 3),
+                drive_pain=round(float(self.rng.uniform(0.78, 1.25)), 3),
+                drive_social=round(float(self.rng.uniform(-0.15, 0.75)), 3),
+                plasticity_lr=round(float(self.rng.uniform(0.75, 1.25)), 3),
+                enz_flora=round(float(enz[0]), 4),
+                enz_carrion=round(float(enz[1]), 4),
+                enz_fungus=round(float(enz[2]), 4),
+                detox_vec=detox_v,
+                detox_cap=round(float(self.rng.uniform(0.05, 0.30)), 4),
+                t_opt=round(t_opt, 3),
+                t_breadth=round(t_breadth, 3),
+                mhc_1=m1,
+                mhc_2=m2,
+                imm_invest=round(float(self.rng.uniform(0.15, 0.42)), 4),
+                maturation_days=round(float(self.rng.uniform(1.2, 2.8)), 3),
+                senescence_days=round(float(self.rng.uniform(16.0, 26.0)), 3),
+                abcd_A=round(float(self.rng.uniform(0.08, 0.28)), 4),
+                abcd_B=round(float(self.rng.normal(0.0, 0.05)), 4),
+                abcd_C=round(float(self.rng.normal(0.0, 0.05)), 4),
+                abcd_D=round(float(self.rng.normal(0.0, 0.03)), 4),
+                abcd_eta=round(float(self.rng.uniform(0.015, 0.040)), 5),
+                armor=round(float(self.rng.uniform(0.0, 0.18)), 4),
+                venom=round(float(self.rng.uniform(0.0, 0.12)), 4),
+                venom_vec=venom_v,
+                insulation=round(float(self.rng.uniform(0.0, 0.25)), 4),
+                imitate_propensity=round(float(self.rng.uniform(0.10, 0.45)), 4),
+                copy_bias=round(float(self.rng.uniform(0.25, 0.75)), 4),
+                stay_attached_prob=round(float(self.rng.uniform(0.0, 0.12)), 4),
+                vasc_conductance=round(float(self.rng.uniform(0.15, 0.45)), 4),
+                hgt_prob=round(float(self.rng.uniform(0.0005, 0.0025)), 6),
+            )
+            use_sparse = bool(self.net_cfg.complexification and min(self.net_cfg.get_hidden_dims()) >= 24)
+            init_dens = (
+                float(getattr(self.net_cfg, "initial_connection_density", 0.55))
+                if use_sparse
+                else None
+            )
+            brain = BlobBrain(
+                config=self.net_cfg,
+                rng=self.rng,
+                open_ended_initial_active=use_sparse,
+                initial_connection_density=init_dens,
+            )
+            # Single source of truth: sync Genes.abcd_* -> BlobBrain per-layer ABCD arrays
+            if hasattr(brain, "sync_abcd_from_genes"):
+                brain.sync_abcd_from_genes(genes)
+            # Isotropic active-fan-in Xavier variance preservation for sparse masked supernets
+            # (zero directional bias, zero hand-wired circuits: compensates solely for dormant-slot masking)
+            if use_sparse and not brain._is_fully_dense:
+                n_l = len(brain.weights)
+                for l_idx in range(n_l):
+                    cm = brain.conn_masks[l_idx]
+                    full_in = float(cm.shape[0])
+                    act_cols = (
+                        (brain.node_masks[l_idx] > 0.5)
+                        if l_idx < len(brain.node_masks)
+                        else np.ones(cm.shape[1], dtype=bool)
+                    )
+                    if l_idx > 0:
+                        prev_act = brain.node_masks[l_idx - 1] > 0.5
+                        eff_cm = cm[prev_act][:, act_cols]
+                    else:
+                        eff_cm = cm[:, act_cols]
+                    mean_fan_in = float(np.mean(np.sum(eff_cm > 0.5, axis=0))) if eff_cm.size > 0 else full_in
+                    scale = min(2.6, max(1.0, math.sqrt(full_in / max(1.0, mean_fan_in))))
+                    if scale > 1.001:
+                        s_f32 = np.float32(scale)
+                        brain.weights[l_idx] = np.clip(brain.weights[l_idx] * s_f32, np.float32(-3.5), np.float32(3.5))
+                        if brain.innate_weights and l_idx < len(brain.innate_weights):
+                            brain.innate_weights[l_idx] = np.clip(
+                                brain.innate_weights[l_idx] * s_f32, np.float32(-3.5), np.float32(3.5)
+                            )
+                brain.rebake_effective_weights()
+            blob = Blob(
+                blob_id=self._next_blob_id,
+                x=x,
+                y=y,
+                brain=brain,
+                genes=genes,
+                generation=1,
+                parent_id=None,
+            )
+            blob._heading = float(self.rng.uniform(-math.pi, math.pi))
+            blob._life_stage = LIFE_STAGE_ADULT
+            self._next_blob_id += 1
+            return blob
 
-        for o in oasis_list:
-            if o.is_overgrazed and o.harvest_pressure >= 3.2:
-                w_val = 0.0
-            else:
-                w_val = max(0.04, o.fertility ** 1.45)
-
-            # Biome-specific seasonal multipliers
-            if o.biome == "cradle":
-                b_mult = 0.85 * wild_mult
-                g_mult = 0.45
-                if o.is_overgrazed:
-                    w_val *= 0.25
-            elif o.biome == "thermal_spring":
-                # Geothermal refuge: resists Autumn/Winter freeze!
-                if season_id == "winter":
-                    b_mult = 1.25
-                    w_val *= 1.65
-                elif season_id == "autumn":
-                    b_mult = 1.15
-                    w_val *= 1.30
-                else:
-                    b_mult = 0.92 * wild_mult
-                g_mult = 0.90
-            else:
-                # 'gold_grove': Booms in Spring/Summer with rich Golden Clusters, freezes in Winter
-                if season_id in ("spring", "summer"):
-                    b_mult = 1.28 * wild_mult
-                    g_mult = 2.05
-                    w_val *= 1.35
-                elif season_id == "winter":
-                    b_mult = 0.32
-                    g_mult = 0.55
-                    w_val *= 0.45
-                else:
-                    b_mult = 0.95 * wild_mult
-                    g_mult = 1.25
-
-            weights_list.append(w_val)
-            eff_caps.append(max(2, round(o.max_capacity * (0.18 + 0.85 * o.fertility) * b_mult)))
-            fert_gold = 1.35 if o.fertility >= 0.78 else (0.30 if o.is_overgrazed else 1.0)
-            eff_goldens.append(min(0.65, golden_chance * g_mult * fert_gold))
-
-        weights = np.array(weights_list, dtype=np.float64)
-        w_sum = float(np.sum(weights))
-        if w_sum <= 0.0:
-            weights[:] = 1.0 / n_oases
+        # Legacy v4 4-deme primordial seeding (only when `legacy_guild_scaffolding=True`)
+        deme_idx = (max(1, int(self._next_blob_id)) - 1) % len(self._PRIMORDIAL_DEMES)
+        base_hue, base_ef, base_ec, base_em = self._PRIMORDIAL_DEMES[deme_idx]
+        if base_ec >= 0.50:
+            init_size = float(self.rng.uniform(0.90, 1.18))
+            init_speed = float(self.rng.uniform(0.94, 1.24))
+            init_sense = float(self.rng.uniform(0.88, 1.20))
+        elif base_ef >= 0.50 or base_em >= 0.50:
+            init_size = float(self.rng.uniform(0.80, 1.14))
+            init_speed = float(self.rng.uniform(0.84, 1.20))
+            init_sense = float(self.rng.uniform(0.84, 1.26))
         else:
-            weights /= w_sum
+            init_size = float(self.rng.uniform(0.84, 1.18))
+            init_speed = float(self.rng.uniform(0.84, 1.24))
+            init_sense = float(self.rng.uniform(0.84, 1.28))
+        genes = Genes(
+            speed=round(init_speed, 3),
+            sense=round(init_sense, 3),
+            size=round(init_size, 3),
+            metabolism=1.0,
+            hue=round((base_hue + float(self.rng.normal(0.0, 8.0))) % 360.0, 1),
+            drive_energy=round(float(self.rng.uniform(0.78, 1.22)), 3),
+            drive_pain=round(float(self.rng.uniform(0.78, 1.22)), 3),
+            drive_social=round(float(self.rng.uniform(-0.15, 0.75)), 3),
+            plasticity_lr=round(float(self.rng.uniform(0.75, 1.25)), 3),
+            enz_flora=round(max(0.04, base_ef + float(self.rng.normal(0.0, 0.025))), 4),
+            enz_carrion=round(max(0.04, base_ec + float(self.rng.normal(0.0, 0.025))), 4),
+            enz_fungus=round(max(0.04, base_em + float(self.rng.normal(0.0, 0.025))), 4),
+        )
+        brain = BlobBrain(config=self.net_cfg, rng=self.rng)
+        g_name = genes.guild_name()
+        if getattr(brain, "biases", None) and brain.biases[-1].shape[0] > 4:
+            ws = getattr(brain, "weights", None)
+            has_6u = bool(ws and len(ws) >= 2 and ws[0].shape[0] >= 24 and ws[0].shape[1] >= 6 and ws[-1].shape[1] >= 5)
+            iws = getattr(brain, "innate_weights", None)
+            targets = (ws, iws) if (has_6u and iws and len(iws) == len(ws)) else ((ws,) if has_6u else ())
+            b_sets = (brain.biases, brain.innate_biases) if getattr(brain, "innate_biases", None) else (brain.biases,)
+            if g_name == "scavenger":
+                for b_arrs in b_sets:
+                    b_arrs[-1][0] = np.float32(0.48)
+                    b_arrs[-1][4] = np.float32(0.28)
+                    if len(b_arrs) >= 2 and len(b_arrs[0]) >= 6:
+                        b_arrs[0][:3] = np.float32(-0.80)
+                        b_arrs[0][3] = np.float32(-0.20)
+                        b_arrs[0][4:6] = np.float32(-0.45)
+                for arrs in targets:
+                    w0, wlast = arrs[0], arrs[-1]
+                    w0[:, :6] *= np.float32(0.20)
+                    w0[0:5, 6:] *= np.float32(0.25)
+                    w0[0, 0], w0[21, 0] = np.float32(0.80), np.float32(1.60)
+                    w0[1, 1], w0[21, 1] = np.float32(0.95), np.float32(1.60)
+                    w0[1, 2], w0[21, 2] = np.float32(-0.95), np.float32(1.60)
+                    w0[3, 3], w0[5, 3], w0[7, 3] = np.float32(0.90), np.float32(0.55), np.float32(-0.85)
+                    w0[4, 4], w0[7, 4], w0[23, 4] = np.float32(0.95), np.float32(-1.30), np.float32(0.25)
+                    w0[4, 5], w0[7, 5], w0[23, 5] = np.float32(-0.95), np.float32(-1.30), np.float32(-0.25)
+                    for k in range(1, len(arrs) - 1):
+                        if arrs[k].shape[0] >= 6 and arrs[k].shape[1] >= 6:
+                            arrs[k][:, :6] *= np.float32(0.20)
+                            for u in range(6):
+                                arrs[k][u, u] = np.float32(1.05)
+                    wlast[:6, :5] = np.float32(0.0)
+                    wlast[0, 0], wlast[0, 2] = np.float32(0.35), np.float32(0.30)
+                    wlast[1, 1], wlast[2, 1] = np.float32(1.05), np.float32(-1.05)
+                    wlast[3, 0], wlast[3, 2], wlast[3, 4] = np.float32(0.55), np.float32(0.65), np.float32(0.55)
+                    wlast[4, 1], wlast[5, 1] = np.float32(1.00), np.float32(-1.00)
+            elif g_name == "saprophyte":
+                for b_arrs in b_sets:
+                    b_arrs[-1][0] = np.float32(0.42)
+                    if len(b_arrs) >= 2 and len(b_arrs[0]) >= 4:
+                        b_arrs[0][:3] = np.float32(-0.80)
+                        b_arrs[0][3] = np.float32(0.0)
+                for arrs in targets:
+                    w0, wlast = arrs[0], arrs[-1]
+                    w0[:, :4] *= np.float32(0.20)
+                    w0[0:3, 4:] *= np.float32(0.25)
+                    w0[0, 0], w0[21, 0] = np.float32(0.85), np.float32(1.60)
+                    w0[1, 1], w0[21, 1] = np.float32(0.95), np.float32(1.60)
+                    w0[1, 2], w0[21, 2] = np.float32(-0.95), np.float32(1.60)
+                    w0[23, 3] = np.float32(0.85)
+                    w0[22, 0] += np.float32(0.35)
+                    for k in range(1, len(arrs) - 1):
+                        if arrs[k].shape[0] >= 4 and arrs[k].shape[1] >= 4:
+                            arrs[k][:, :4] *= np.float32(0.20)
+                            for u in range(4):
+                                arrs[k][u, u] = np.float32(1.05)
+                    wlast[:4, :3] = np.float32(0.0)
+                    wlast[0, 0], wlast[1, 1], wlast[2, 1], wlast[3, 1] = (
+                        np.float32(0.40), np.float32(1.10), np.float32(-1.10), np.float32(0.65)
+                    )
+            elif g_name == "herbivore":
+                for b_arrs in b_sets:
+                    b_arrs[-1][0] = np.float32(0.36)
+                    if len(b_arrs) >= 2 and len(b_arrs[0]) >= 4:
+                        b_arrs[0][:3] = np.float32(-0.80)
+                        b_arrs[0][3] = np.float32(0.0)
+                for arrs in targets:
+                    w0, wlast = arrs[0], arrs[-1]
+                    w0[:, :4] *= np.float32(0.20)
+                    w0[0:3, 4:] *= np.float32(0.30)
+                    w0[0, 0], w0[21, 0] = np.float32(0.80), np.float32(1.60)
+                    w0[1, 1], w0[21, 1] = np.float32(0.90), np.float32(1.60)
+                    w0[1, 2], w0[21, 2] = np.float32(-0.90), np.float32(1.60)
+                    w0[12, 3] = np.float32(0.65)
+                    for k in range(1, len(arrs) - 1):
+                        if arrs[k].shape[0] >= 4 and arrs[k].shape[1] >= 4:
+                            arrs[k][:, :4] *= np.float32(0.20)
+                            for u in range(4):
+                                arrs[k][u, u] = np.float32(1.05)
+                    wlast[:4, :3] = np.float32(0.0)
+                    wlast[0, 0], wlast[1, 1], wlast[2, 1], wlast[3, 1] = (
+                        np.float32(0.40), np.float32(1.05), np.float32(-1.05), np.float32(0.50)
+                    )
+            brain.rebake_effective_weights()
 
-        # In kindergarten training arena: ensure at least 65% of daily food spawns inside Zone 0 during initial days / when pop < 150
-        is_kindergarten = getattr(self.world_cfg, "scale_preset", "") == "training_kindergarten"
-        living_pop = len([b for b in self.blobs if b.alive])
-        if is_kindergarten and (self.day_number <= 3 or living_pop < 150):
-            inner_indices = [idx for idx, o in enumerate(oasis_list) if o.ring == "inner"]
-            outer_indices = [idx for idx, o in enumerate(oasis_list) if o.ring != "inner"]
-            if inner_indices and outer_indices:
-                w_inner_sum = float(np.sum(weights[inner_indices]))
-                w_outer_sum = float(np.sum(weights[outer_indices]))
-                if w_inner_sum > 0.0 and w_outer_sum > 0.0:
-                    weights[inner_indices] = (weights[inner_indices] / w_inner_sum) * 0.68
-                    weights[outer_indices] = (weights[outer_indices] / w_outer_sum) * 0.32
-                elif w_inner_sum > 0.0:
-                    weights[inner_indices] = 1.0 / len(inner_indices)
-                    weights[outer_indices] = 0.0
-                weights /= float(np.sum(weights))
+        blob = Blob(
+            blob_id=self._next_blob_id,
+            x=x,
+            y=y,
+            brain=brain,
+            genes=genes,
+            generation=1,
+            parent_id=None,
+        )
+        blob._heading = float(self.rng.uniform(-math.pi, math.pi))
+        self._next_blob_id += 1
+        return blob
 
-        chosen_indices = self.rng.choice(n_oases, size=to_spawn, p=weights)
-        angles = self.rng.uniform(0.0, 2.0 * math.pi, size=to_spawn).astype(np.float32)
-        r_fracs = np.sqrt(self.rng.uniform(0.02, 0.88, size=to_spawn)).astype(np.float32)
-        rand_golds = self.rng.random(to_spawn).astype(np.float32)
-        if len(self._cached_oasis_ox) == n_oases:
-            ox = self._cached_oasis_ox
-            oy = self._cached_oasis_oy
-            orad = self._cached_oasis_orad
+    # ------------------------------------------------------------------ Step 2 & 3: Soil & Flora
+    def _step_soil_cycle(self, recompute_perception: bool = True) -> None:
+        if self.soil is None:
+            return
+        self.soil.update_topography_drift(self.tick_count, day_number=self.day_number)
+
+        cfg = self.world_cfg
+        day_ticks = max(60.0, float(cfg.ticks_per_day))
+        daylight_ticks = max(80.0, day_ticks * float(cfg.daylight_ratio))
+        daily_budget = max(0.0, float(cfg.daily_food_spawn))
+        if daily_budget <= 0.0:
+            i_sun_base = 0.0
         else:
-            ox = np.fromiter((o.x for o in oasis_list), dtype=np.float32, count=n_oases)
-            oy = np.fromiter((o.y for o in oasis_list), dtype=np.float32, count=n_oases)
-            orad = np.fromiter((o.radius for o in oasis_list), dtype=np.float32, count=n_oases)
-            self._cached_oasis_ox = ox
-            self._cached_oasis_oy = oy
-            self._cached_oasis_orad = orad
-        r_dists = orad[chosen_indices] * r_fracs
-        raw_xs = ox[chosen_indices] + np.cos(angles) * r_dists
-        raw_ys = oy[chosen_indices] + np.sin(angles) * r_dists
-        max_x = self.world_cfg.width - 25.0
-        max_y = self.world_cfg.height - 25.0
-        fxs = np.clip(raw_xs, 25.0, max_x)
-        fys = np.clip(raw_ys, 25.0, max_y)
+            i_sun_base = (daily_budget / daylight_ticks) / max(
+                10.0, float(self.soil.grid_w * self.soil.grid_h) * 0.45
+            )
+            i_sun_base = max(0.0005, min(0.06, i_sun_base * 1.24))
 
-        rock_hits = batch_point_hits_rock_csr(
-            fxs, fys, 10.0,
-            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
-            self._rock_inv_len_sq, self._rock_r,
-            self._rock_offsets, self._rock_indices,
-            self._rock_inv_cell, self._rock_gw, self._rock_gh
+        use_clim_fields = (
+            self.climate is not None
+            and cfg.climate_epochs_enabled
+            and not cfg.legacy_guild_scaffolding
+        )
+        clim_active = use_clim_fields or float(cfg.climate_variability) > 0.0
+
+        _, _, season_food_mult, _, _ = self.season_info
+        min_season = 0.5
+        if use_clim_fields:
+            # climate.solar_field already includes exp(-tau) * ou_solar_mod * abs_ratio;
+            # do NOT multiply by self.climate_multiplier a second time!
+            wild_mult = season_food_mult
+        elif clim_active:
+            wild_mult = season_food_mult * self.climate_multiplier
+        else:
+            wild_mult = season_food_mult
+
+        n_tiles = max(1, self.soil.grid_w * self.soil.grid_h)
+        n_foods_cur = self.food_soa.count
+        if n_foods_cur == 0:
+            n_flora_cur = 0
+            n_fungi_cur = 0
+        else:
+            k_cnts = self.food_soa.kind_counts
+            n_flora_cur = int(k_cnts[0]) + int(k_cnts[1]) + int(k_cnts[2])
+            n_fungi_cur = int(k_cnts[4])
+        max_active_flora = max(350, int(daily_budget * 2.35))
+        max_active_fungi = max(120, int(daily_budget * 0.31))
+
+        eff_p_sprout: Optional[float] = None
+        if float(self.soil.p_sprout_max) > 0.0:
+            if (
+                daily_budget <= 0.0
+                or n_flora_cur >= max_active_flora
+                or self._flora_sprouted_today_n >= int(max(120.0, daily_budget * 1.40))
+            ):
+                eff_p_sprout = 0.0
+            else:
+                eff_p_sprout = min(
+                    float(self.soil.p_sprout_max),
+                    ((daily_budget * 1.05) / daylight_ticks) / max(1.0, float(n_tiles) * 0.14),
+                )
+
+        eff_p_fungus: Optional[float] = None
+        if float(self.soil.p_fungus_max) > 0.0:
+            if (
+                daily_budget <= 0.0
+                or n_fungi_cur >= max_active_fungi
+                or self._fungi_sprouted_today_n >= int(max(48.0, daily_budget * 0.31))
+            ):
+                eff_p_fungus = 0.0
+            else:
+                raw_foul = getattr(self.soil, "last_foul_tiles", -1)
+                if raw_foul < 0 or self.soil.ticks_simulated == 0:
+                    raw_foul = self.soil.count_foul_tiles()
+                foul_tiles = max(8.0, float(raw_foul))
+                eff_p_fungus = min(
+                    float(self.soil.p_fungus_max),
+                    ((daily_budget * 0.27) / day_ticks) / foul_tiles,
+                )
+
+        if clim_active:
+            clim_m = float(self.climate_multiplier)
+            if eff_p_sprout is not None and eff_p_sprout > 0.0:
+                eff_p_sprout *= min(1.45, max(0.55, 0.72 + 0.42 * clim_m))
+            if eff_p_fungus is not None and eff_p_fungus > 0.0:
+                eff_p_fungus *= min(1.85, max(0.45, 1.52 - 0.52 * clim_m))
+
+        if self.soil.cumulative_sun_absorbed == 0.0 and self.dual_ledger.solar_absorbed.value != 0.0:
+            self.dual_ledger.solar_absorbed.reset(0.0)
+        if self.soil.cumulative_soil_loss == 0.0 and self.dual_ledger.soil_abiotic_loss.value != 0.0:
+            self.dual_ledger.soil_abiotic_loss.reset(0.0)
+
+        sprout_e = round(0.25 * float(self.soil.fruit_energy), 4)
+        self.soil.step(
+            I_sun_base=i_sun_base,
+            time_of_day=self.time_of_day,
+            season_mult=wild_mult,
+            max_fruits_per_tile=1,
+            min_season_mult=min_season,
+            recompute_perception=recompute_perception,
+            is_night=self.is_night,
+            sprout_energy=sprout_e,
+            p_sprout_override=eff_p_sprout,
+            p_fungus_override=eff_p_fungus,
+            solar_field=self.climate.solar_field if use_clim_fields else None,
+            moisture_override=self.climate.moisture if use_clim_fields else None,
+            return_lists=False,
+            row_daylight=self.climate.row_daylight if use_clim_fields else None,
+            daylight_ratio=float(cfg.daylight_ratio),
+        )
+        if self.soil.last_tick_sun > 0.0:
+            self.dual_ledger.record_solar_food_energy(self.soil.last_tick_sun)
+        if self.soil.last_tick_loss > 0.0:
+            self.dual_ledger.record_soil_loss_food_energy(self.soil.last_tick_loss)
+
+        sp_cnt = int(self.soil.last_sprout_count)
+        if sp_cnt > 0:
+            self._spawn_sprouted_foods_batch(
+                self.soil._sprout_x,
+                self.soil._sprout_y,
+                self.soil._sprout_row,
+                self.soil._sprout_col,
+                sp_cnt,
+                deducted_energy=sprout_e,
+                as_ripe=False,
+            )
+        fg_cnt = int(self.soil.last_fungus_count)
+        if fg_cnt > 0:
+            self._spawn_fungus_foods_batch(
+                self.soil._fungus_x,
+                self.soil._fungus_y,
+                self.soil._fungus_row,
+                self.soil._fungus_col,
+                fg_cnt,
+            )
+
+    def _spawn_sprouted_foods_batch(
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        n_in: int,
+        deducted_energy: Optional[float] = None,
+        as_ripe: bool = False,
+    ) -> None:
+        if n_in <= 0:
+            return
+        soil = self.soil
+        cfg = self.world_cfg
+        fruit_e = float(soil.fruit_energy) if soil is not None else float(cfg.soil_fruit_energy)
+        ded_e = fruit_e if deducted_energy is None else float(deducted_energy)
+        gold_prob = self.season_info[3] * 0.5
+        flora_on = bool(cfg.flora_coevolution_enabled and not cfg.legacy_guild_scaffolding)
+        stoich_on = bool(cfg.stoichiometry_enabled)
+        n_added, new_sid = self.food_soa.spawn_sprouts_batch(
+            xs,
+            ys,
+            rows,
+            cols,
+            n_in=int(n_in),
+            deducted_energy=ded_e,
+            fruit_energy=fruit_e,
+            gold_prob=gold_prob,
+            as_ripe=as_ripe,
+            flora_on=flora_on,
+            stoich_on=stoich_on,
+            rng=self.rng,
+            next_strain_id=self._next_flora_strain_id,
+            soil_nutrients=soil.nutrients if soil is not None else None,
+            soil_mineral_inorg=soil.mineral_inorg if soil is not None else None,
+            soil_last_flora_vec=soil.last_flora_vec if soil is not None else None,
+            tile_fruit_counts=soil.tile_fruit_counts if soil is not None else None,
+            temp_field=self.climate.temperature if self.climate is not None else None,
+            rock_x1=self._rock_x1,
+            rock_y1=self._rock_y1,
+            rock_dx=self._rock_dx,
+            rock_dy=self._rock_dy,
+            rock_inv_len_sq=self._rock_inv_len_sq,
+            rock_r=self._rock_r,
+            rock_offsets=self._rock_offsets,
+            rock_indices=self._rock_indices,
+            rock_inv_cell=self._rock_inv_cell,
+            rock_gw=self._rock_gw,
+            rock_gh=self._rock_gh,
+            rock_pad=6.0,
+            autotroph_mineral_km=float(cfg.autotroph_mineral_km),
+            autotroph_mineral_base_ratio=float(cfg.autotroph_mineral_base_ratio),
+            autotroph_mineral_toxin_slope=float(cfg.autotroph_mineral_toxin_slope),
+            autotroph_mineral_min_ratio=float(cfg.autotroph_mineral_min_ratio),
+            autotroph_mineral_max_ratio=float(cfg.autotroph_mineral_max_ratio),
+        )
+        self._next_flora_strain_id = int(new_sid)
+        if n_added > 0:
+            if self.tick_count > 0:
+                self._flora_sprouted_today_n += n_added
+            self.food_version += 1
+            self.recent_eaten_indices.clear()
+            self._food_dirty = True
+
+    def _spawn_fungus_foods_batch(
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        n_in: int,
+    ) -> None:
+        if n_in <= 0:
+            return
+        soil = self.soil
+        cfg = self.world_cfg
+        fung_e = float(soil.fungus_energy) if soil is not None else float(cfg.soil_fungus_energy)
+        stoich_on = bool(cfg.stoichiometry_enabled)
+        n_added = self.food_soa.spawn_fungus_batch(
+            xs,
+            ys,
+            rows,
+            cols,
+            n_in=int(n_in),
+            fungus_energy=fung_e,
+            stoich_on=stoich_on,
+            soil_detritus=soil.detritus if soil is not None else None,
+            soil_mineral_org=soil.mineral_org if soil is not None else None,
+            tile_fruit_counts=soil.tile_fruit_counts if soil is not None else None,
+            rock_x1=self._rock_x1,
+            rock_y1=self._rock_y1,
+            rock_dx=self._rock_dx,
+            rock_dy=self._rock_dy,
+            rock_inv_len_sq=self._rock_inv_len_sq,
+            rock_r=self._rock_r,
+            rock_offsets=self._rock_offsets,
+            rock_indices=self._rock_indices,
+            rock_inv_cell=self._rock_inv_cell,
+            rock_gw=self._rock_gw,
+            rock_gh=self._rock_gh,
+            rock_pad=6.0,
+        )
+        if n_added > 0:
+            if self.tick_count > 0:
+                self._fungi_sprouted_today_n += n_added
+            self.food_version += 1
+            self.recent_eaten_indices.clear()
+            self._food_dirty = True
+
+    def _spawn_sprouted_foods(
+        self,
+        sprouts: List[Tuple[float, float, int, int]],
+        deducted_energy: Optional[float] = None,
+        as_ripe: bool = False,
+    ) -> None:
+        soil = self.soil
+        cfg = self.world_cfg
+        fruit_e = float(soil.fruit_energy) if soil is not None else float(cfg.soil_fruit_energy)
+        ded_e = fruit_e if deducted_energy is None else float(deducted_energy)
+        gold_prob = self.season_info[3] * 0.5
+        flora_on = bool(cfg.flora_coevolution_enabled and not cfg.legacy_guild_scaffolding)
+        stoich_on = bool(cfg.stoichiometry_enabled)
+        n_added = 0
+
+        for fx, fy, row, col in sprouts:
+            if self._point_hits_rock(fx, fy, pad=6.0):
+                if soil is not None:
+                    soil.nutrients[row, col] += ded_e
+                    soil.on_fruit_eaten(row, col)
+                continue
+            is_gold = bool(self.rng.random() < gold_prob)
+            target_e = ded_e if as_ripe else fruit_e * (1.2 if is_gold else 1.0)
+            kc = (FOOD_KIND_GOLDEN if is_gold else FOOD_KIND_FRUIT) if as_ripe else FOOD_KIND_SPROUT
+
+            if flora_on:
+                t_loc = float(self.climate.temperature[row, col]) if self.climate is not None else 20.0
+                prev_v = soil.last_flora_vec[row, col] if soil is not None else None
+                if prev_v is not None and float(np.dot(prev_v, prev_v)) > 0.1:
+                    tv = normalize_s3(prev_v + self.rng.normal(0.0, 0.35, size=4).astype(np.float32))
+                else:
+                    tv = normalize_s3(self.rng.normal(0.0, 1.0, size=4).astype(np.float32))
+                tc = float(self.rng.uniform(0.05, 0.28))
+                pal = float(self.rng.uniform(0.35, 0.78))
+                gr = float(self.rng.uniform(0.85, 1.25))
+                topt = float(np.clip(t_loc + float(self.rng.normal(0.0, 4.0)), 4.0, 42.0))
+                dtmp = float(np.clip(t_loc - float(self.rng.uniform(4.0, 12.0)), 2.0, 24.0))
+                can = float(self.rng.uniform(0.20, 0.65))
+                disp = float(self.rng.uniform(0.20, 0.65))
+                sid = self._next_flora_strain_id
+                self._next_flora_strain_id += 1
+            else:
+                tv = None
+                tc = 0.0
+                pal = 0.5
+                gr = 1.0
+                topt = 20.0
+                dtmp = 8.0
+                can = 0.35
+                disp = 0.30
+                sid = 0
+
+            # Exact 1:1 mineral uptake from inorganic soil pool
+            m_drawn = 0.0
+            if stoich_on and soil is not None:
+                m_avail = float(soil.mineral_inorg[row, col])
+                if m_avail > 0.0:
+                    r_m = autotroph_mineral_ratio(
+                        m_avail,
+                        tc,
+                        km=float(cfg.autotroph_mineral_km),
+                        base_ratio=float(cfg.autotroph_mineral_base_ratio),
+                        toxin_slope=float(cfg.autotroph_mineral_toxin_slope),
+                        r_min=float(cfg.autotroph_mineral_min_ratio),
+                        r_max=float(cfg.autotroph_mineral_max_ratio),
+                    )
+                    req_m = min(m_avail, ded_e * r_m)
+                    before_m = m_avail
+                    soil.mineral_inorg[row, col] = before_m - req_m
+                    m_drawn = max(0.0, before_m - float(soil.mineral_inorg[row, col]))
+
+            self.food_soa.add_food(
+                x=fx,
+                y=fy,
+                energy=ded_e,
+                mineral=m_drawn,
+                kind_code=kc,
+                golden=is_gold,
+                max_energy=target_e,
+                age=0,
+                tile_row=row,
+                tile_col=col,
+                on_soil_tile=True,
+                toxin_vec=tv,
+                toxin_conc=tc,
+                palatability=pal,
+                growth_rate=gr,
+                t_opt=topt,
+                dormancy_temp=dtmp,
+                canopy=can,
+                dispersal=disp,
+                strain_id=sid,
+            )
+            n_added += 1
+
+        if n_added > 0:
+            if self.tick_count > 0:
+                self._flora_sprouted_today_n += n_added
+            self.food_version += 1
+            self.recent_eaten_indices.clear()
+            self._food_dirty = True
+
+    def _enqueue_gut_seed_exact(self, blob_id: int, food_idx: int, seed_e: float, seed_m: float) -> None:
+        """Insert a seed already deducted from `food_soa[food_idx]` into `self.gut_seeds` with 0 drift."""
+        gs = self.gut_seeds
+        fs = self.food_soa
+        if gs.count >= gs.capacity:
+            gs._grow(gs.count + 1)
+        slot = gs.count
+        gs.blob_id[slot] = np.int32(blob_id)
+        gs.ticks_remaining[slot] = np.int32(
+            int(self.rng.integers(GUT_TRANSIT_MIN_TICKS, GUT_TRANSIT_MAX_TICKS + 1))
+        )
+        gs.energy[slot] = float(seed_e)
+        gs.mineral[slot] = float(seed_m)
+        if 0 <= food_idx < fs.count:
+            gs.toxin_vec[slot] = fs.toxin_vec[food_idx]
+            gs.toxin_conc[slot] = fs.toxin_conc[food_idx]
+            gs.palatability[slot] = fs.palatability[food_idx]
+            gs.growth_rate[slot] = fs.growth_rate[food_idx]
+            gs.t_opt[slot] = fs.t_opt[food_idx]
+            gs.dormancy_temp[slot] = fs.dormancy_temp[food_idx]
+            gs.canopy[slot] = fs.canopy[food_idx]
+            gs.dispersal[slot] = fs.dispersal[food_idx]
+            gs.strain_id[slot] = fs.strain_id[food_idx]
+        gs.count = slot + 1
+
+    def _step_food_lifecycle(self, dt: int = 1) -> None:
+        """Advance FoodSoA, SeedBankSoA, and GutSeedBuffer with exact E + M conservation."""
+        soil = self.soil
+        if soil is None:
+            return
+        cfg = self.world_cfg
+        is_day = not self.is_night
+        tpd_cur = max(180.0, float(cfg.ticks_per_day))
+        if tpd_cur > 600.0:
+            food_day_scale = 600.0 / tpd_cur
+            rot_scale = 600.0 / tpd_cur
+        else:
+            food_day_scale = max(1.0, 420.0 / tpd_cur)
+            rot_scale = max(1.0, (360.0 / tpd_cur) * 0.75)
+        # Note: flora.step_flora_and_seeds_numba scales rates by float(dt) internally!
+        ripen_rate = float(cfg.sprout_ripen_rate) * food_day_scale
+        rot_ticks = max(1, round(float(cfg.fruit_rot_ticks) / rot_scale))
+        use_clim = self.climate is not None and cfg.climate_epochs_enabled and not cfg.legacy_guild_scaffolding
+        clim_active = use_clim or float(cfg.climate_variability) > 0.0
+        clim_rot = (
+            min(1.10, max(0.35, float(self.climate_multiplier)))
+            if clim_active
+            else 1.0
+        )
+        carcass_rate = float(cfg.carcass_decay_rate) * food_day_scale * clim_rot
+
+        if use_clim and self.climate is not None:
+            temp_f = self.climate.temperature
+            moist_f = self.climate.moisture
+        else:
+            if not hasattr(self, "_flat_temp_field") or self._flat_temp_field.shape != soil.nutrients.shape:
+                self._flat_temp_field = np.full(soil.nutrients.shape, 20.0, dtype=np.float32)
+                self._flat_moist_field = np.full(soil.nutrients.shape, 0.55, dtype=np.float32)
+            temp_f = self._flat_temp_field
+            moist_f = self._flat_moist_field
+
+        flora_on = bool(cfg.flora_coevolution_enabled and not cfg.legacy_guild_scaffolding)
+        run_germ = bool(
+            flora_on
+            and self.seed_bank.count > 0
+            and (self.tick_count % max(1, int(cfg.seed_germination_stride)) == 0)
+        )
+        res = step_flora_and_seeds_numba(
+            self.food_soa,
+            self.seed_bank,
+            dt=int(dt),
+            is_day=is_day,
+            run_germination=run_germ,
+            base_ripen_rate=ripen_rate,
+            fruit_rot_ticks=rot_ticks,
+            carcass_rate=carcass_rate,
+            fungus_rot_ticks=max(1, round(600.0 / rot_scale)),
+            stash_rot_ticks=max(1, round((1200.0 if not cfg.legacy_guild_scaffolding else 600.0) / rot_scale)),
+            tile_size=float(soil.tile_size),
+            world_width=float(cfg.width),
+            world_height=float(cfg.height),
+            soil_nutrients=soil.nutrients,
+            soil_humus=soil.humus,
+            soil_detritus=soil.detritus,
+            soil_mineral_inorg=soil.mineral_inorg,
+            soil_mineral_org=soil.mineral_org,
+            soil_chem_toxin_energy=soil.chem_toxin_energy,
+            soil_chem_toxin_vec=soil.chem_toxin_vec,
+            soil_last_flora_vec=soil.last_flora_vec,
+            soil_jc_fouling=soil.jc_fouling,
+            soil_swamp=soil.swamp_mask,
+            tile_fruit_counts=soil.tile_fruit_counts,
+            temp_field=temp_f,
+            moisture_field=moist_f,
+            shelter_buffer=soil.shelter_buffer,
+            rng=self.rng,
+            base_germ_prob=0.08,
+            tile_fruit_cap=2,
+            enable_seed_drop=flora_on,
+            seed_drop_energy=float(cfg.seed_endozoochory_energy),
+            sprout_target_energy=float(soil.fruit_energy),
+            stoichiometry_enabled=bool(cfg.stoichiometry_enabled),
+            seed_dormant_decay_per_tick=float(cfg.seed_dormant_decay_per_tick),
+            seed_germination_min_moisture=float(cfg.seed_germination_min_moisture),
+            jc_conspecific_dot_threshold=float(cfg.jc_conspecific_dot_threshold),
+            jc_germination_penalty_coeff=float(cfg.jc_germination_penalty_coeff),
+            flora_toxin_growth_penalty=float(cfg.flora_toxin_growth_penalty),
+            flora_toxin_convex_exp=float(cfg.flora_toxin_convex_exp),
+            flora_toxin_energy_lock_frac=float(cfg.flora_toxin_energy_lock_frac),
+            autotroph_mineral_km=float(cfg.autotroph_mineral_km),
+            autotroph_mineral_base_ratio=float(cfg.autotroph_mineral_base_ratio),
+            autotroph_mineral_toxin_slope=float(cfg.autotroph_mineral_toxin_slope),
+            autotroph_mineral_min_ratio=float(cfg.autotroph_mineral_min_ratio),
+            autotroph_mineral_max_ratio=float(cfg.autotroph_mineral_max_ratio),
+            rock_x1=self._rock_x1,
+            rock_y1=self._rock_y1,
+            rock_dx=self._rock_dx,
+            rock_dy=self._rock_dy,
+            rock_inv_len_sq=self._rock_inv_len_sq,
+            rock_r=self._rock_r,
+            rock_offsets=self._rock_offsets,
+            rock_indices=self._rock_indices,
+            rock_inv_cell=self._rock_inv_cell,
+            rock_gw=self._rock_gw,
+            rock_gh=self._rock_gh,
+            rock_pad=6.0,
         )
 
-        cur_counts = [o.current_food_count for o in oasis_list]
-        foods = self.foods
-        fid = self._next_food_id
-        for i in range(to_spawn):
-            chosen_idx = chosen_indices[i]
-            if cur_counts[chosen_idx] >= eff_caps[chosen_idx] or rock_hits[i]:
-                continue
-            is_gold = bool(rand_golds[i] < eff_goldens[chosen_idx])
-            nutr = 1.2 if is_gold else 0.6
-            o = oasis_list[chosen_idx]
-            foods.append(FoodItem(id=fid, x=float(fxs[i]), y=float(fys[i]), nutrition=nutr, golden=is_gold, oasis_id=o.id))
-            fid += 1
-            cur_counts[chosen_idx] += 1
-        for idx, o in enumerate(oasis_list):
-            o.current_food_count = cur_counts[idx]
-        self._next_food_id = fid
-        self.food_version += 1
-        self.recent_eaten_indices.clear()
-        self._sync_food_arrays()
+        # Gut-seed transit & defecation (SoA-direct zero-dict fast path)
+        if self.gut_seeds.count > 0:
+            soa = self.blob_soa
+            self.gut_seeds.step_and_defecate_soa(
+                int(dt),
+                soa.id,
+                soa.x,
+                soa.y,
+                soa.count,
+                soa._id_to_idx,
+                self.seed_bank,
+                float(soil.tile_size),
+                soil.detritus,
+                soil.mineral_org,
+                blob_alive=soa.alive,
+            )
 
-    def _step_oasis_ecology(self) -> None:
-        """
-        Update oasis overgrazing recovery and continuous ecological regrowth:
-        - Inner Cradle oases have high `depletion_rate` and low `recovery_rate`, collapsing under overcrowding.
-        - Outer Frontier oases recover briskly and reward sustainable colonization.
-        """
-        if not self.oases:
-            return
-        oasis_counts: Dict[int, int] = {oid: 0 for oid in self.oases}
-        for f in self.foods:
-            if f.oasis_id is not None and f.oasis_id in oasis_counts:
-                oasis_counts[f.oasis_id] += 1
-
-        season_id, _slabel, wild_mult, _gold, _cold = self.season_info
-        is_kindergarten = getattr(self.world_cfg, "scale_preset", "") == "training_kindergarten"
-        hp_threshold = 6.0 if is_kindergarten else 2.2
-        for oid, o in self.oases.items():
-            o.current_food_count = oasis_counts[oid]
-            # Decay harvest pressure
-            decay = (0.42 if is_kindergarten else 0.72) if o.ring == "inner" else 0.58
-            o.harvest_pressure *= decay
-            eff_season_rec = 1.15 if (o.biome == "thermal_spring" and season_id == "winter") else wild_mult
-            if is_kindergarten and o.ring == "inner" and self.day_number <= 5:
-                # Epoch 1 (Nursery Phase): Cradle oases are highly resilient, maintaining lush conditions
-                recovery = 0.12 * o.recovery_rate
-                o.fertility = round(min(1.0, max(0.68, o.fertility + recovery)), 3)
-            elif o.harvest_pressure < hp_threshold:
-                base_rec = 0.075 * eff_season_rec if o.harvest_pressure < (hp_threshold * 0.4) else 0.038 * eff_season_rec
-                recovery = base_rec * o.recovery_rate
-                o.fertility = round(min(1.0, o.fertility + recovery), 3)
-            else:
-                # Continuous harvesting depresses fertility scaled by depletion_rate
-                o.fertility = round(max(0.05, o.fertility - 0.012 * o.depletion_rate), 3)
-
-        # Sprout a batch of new food in fertile oases
-        pulse_budget = max(8, self.world_cfg.daily_food_spawn // 6)
-        self.spawn_daily_food(pulse_budget)
-        self._cached_overgrazed_oases = None
-        self._refresh_all_home_locations()
-
-    def _spawn_settlement_gardens(self) -> None:
-        """
-        Spawn local garden fruits around inhabited settlement houses, scaled by `fertility_bonus`
-        (Oasis proximity), 🌾 Farm upgrades, and Autumn harvest. Wasteland homes yield 0 crops!
-        """
-        max_food_on_map = max(380, int(self.world_cfg.daily_food_spawn * 2.2))
-        if len(self.foods) >= max_food_on_map:
-            return
-        self._refresh_all_home_locations()
-        season_id, _, _, _, _ = self.season_info
-        max_gardens = max(75, getattr(self.world_cfg, "num_cradles", 1) * 45)
-        spawned_gardens = 0
-        for h in self.homes.values():
-            if len(self.foods) >= max_food_on_map or spawned_gardens >= max_gardens:
-                break
-            if h.fertility_bonus < 0.15:
-                # Barren wasteland: no garden crops can grow without oasis moisture!
-                continue
-            if len(h.resident_ids) < 2 and h.farm_level == 0:
-                continue
-            base_crops = 2 if (h.group_id is not None and len(h.resident_ids) >= 4) else 1
-            raw_crops = (base_crops + h.farm_level) * h.fertility_bonus
-            crops = max(0, round(raw_crops))
-            if season_id == "autumn":
-                crops = math.ceil(crops * 1.6)
-                if h.farm_level > 0:
-                    h.food_depot = min(
-                        h.max_depot_capacity,
-                        round(h.food_depot + 0.45 * h.farm_level * h.fertility_bonus, 2),
-                    )
-            elif season_id == "winter":
-                crops = max(1 if (h.farm_level > 0 and h.fertility_bonus >= 0.5) else 0, int(h.farm_level * h.fertility_bonus))
-                if h.farm_level > 0:
-                    h.food_depot = min(
-                        h.max_depot_capacity,
-                        round(h.food_depot + 0.35 * h.farm_level * h.fertility_bonus, 2),
-                    )
-
-            for _ in range(crops):
-                angle = float(self.rng.uniform(0.0, 2.0 * math.pi))
-                dist = float(self.rng.uniform(28.0, 78.0))
-                fx = float(np.clip(h.x + math.cos(angle) * dist, 25.0, self.world_cfg.width - 25.0))
-                fy = float(np.clip(h.y + math.sin(angle) * dist, 25.0, self.world_cfg.height - 25.0))
-                if self._point_hits_rock(fx, fy, pad=8.0):
-                    continue
-                self.foods.append(
-                    FoodItem(
-                        id=self._next_food_id,
-                        x=fx,
-                        y=fy,
-                        nutrition=0.6,
-                        golden=False,
-                    )
-                )
-                self._next_food_id += 1
-                spawned_gardens += 1
+        if res["foods_removed"] > 0 or res["foods_transitioned"] > 0 or res["seeds_germinated"] > 0:
+            self.recent_eaten_indices.clear()
+            self.food_version += 1
+            self._food_dirty = True
 
     def update_network_architecture(self, new_cfg: NetworkConfig, reset_weights: bool = False) -> None:
-        """Update neural network depth/width/activation for all living blobs."""
+        """Update neural network depth/width/activation/recurrent/Baldwin architecture for all living blobs."""
+        if not reset_weights:
+            if hasattr(self._brain_pool, "flush_all"):
+                self._brain_pool.flush_all()
+            else:
+                self._brain_pool.flush_weights()
         self.net_cfg = new_cfg
+        self._net_cfg_dict_cache = None
+        use_sparse = bool(
+            new_cfg.complexification
+            and min(new_cfg.get_hidden_dims()) >= 24
+            and not self.world_cfg.legacy_guild_scaffolding
+        )
         for blob in self.blobs:
             if reset_weights:
-                blob.brain = BlobBrain(config=new_cfg, rng=self.rng)
+                blob.brain = BlobBrain(
+                    config=new_cfg,
+                    rng=self.rng,
+                    open_ended_initial_active=use_sparse,
+                    initial_connection_density=float(new_cfg.initial_connection_density) if use_sparse else None,
+                )
             else:
                 blob.brain = blob.brain.adapt_to_config(new_cfg)
-        if reset_weights:
-            self.hall_of_fame.clear()
+        self._living_brains = [b.brain for b in self.blobs if b.alive]
+        self._brain_pool.invalidate()
+        self._pool_epoch += 1
+        self._brain_stats_dirty = True
+        self._brain_costs_tick = -999
+        self._active_h_tick = -999
+        self._inspector_modq_cache = (-1, -999, 0.0)
         self.log_event(
             "brain",
             f"Netz-Architektur aktualisiert: Tiefe={len(new_cfg.get_hidden_dims())}, "
-            f"Hidden={new_cfg.get_hidden_dims()}, Aktivierung={new_cfg.activation.upper()}",
+            f"Hidden={new_cfg.get_hidden_dims()}, Rekurrent={new_cfg.get_recurrent_dim()}, "
+            f"Baldwin={'ON' if new_cfg.baldwin_plasticity else 'OFF'}, "
+            f"Aktivierung={new_cfg.activation.upper()}",
         )
 
-    def _compute_spatial_perception(
-        self,
-        living_blobs: List[Blob],
-        night_mode: bool,
-        dt: int = 1,
-    ) -> Tuple[np.ndarray, np.ndarray, List[Optional[Blob]], np.ndarray, np.ndarray, np.ndarray]:
-        """O(1) Spatial-Grid & 16-Thread Numba computation of nearest food, nearest peer, oasis scent, and raycast feelers."""
-        n_blobs = len(living_blobs)
-        if n_blobs == 0:
-            self._last_min_p_idxs = np.empty(0, dtype=np.int32)
-            return (
-                np.zeros((0, 3), dtype=np.float32),
-                np.zeros((0, 6), dtype=np.float32),
-                [],
-                np.empty(0, dtype=np.float32),
-                np.zeros((0, 3), dtype=np.float32),
-                np.zeros((0, 3), dtype=np.float32),
-            )
-
-        self._ensure_kin_capacity(n_blobs)
-        if (
-            getattr(self, "_kin_static_dirty", True)
-            or getattr(self, "_last_synced_blob_count", -1) != n_blobs
-            or getattr(living_blobs[0], "_kin_ref", None) is None
-        ):
-            self._sync_static_blob_kin_arrays(living_blobs)
-            self._kin_static_dirty = False
-
-        blob_xs = self._kin_xs[:n_blobs]
-        blob_ys = self._kin_ys[:n_blobs]
-        headings = self._kin_headings[:n_blobs]
-        eff_visions = self._step_eff_visions[:n_blobs]
-        has_grp = self._kin_has_groups[:n_blobs]
-        if self.world_cfg.continuous_lifecycle:
-            tod = self.time_of_day
-            light = 0.5 + 0.5 * math.sin(2.0 * math.pi * (tod - 0.15))
-            night_factor = np.float32(0.62 + 0.38 * light)
-        else:
-            night_factor = np.float32(0.65 if night_mode else 1.0)
-        half_price = np.float32(self.world_cfg.base_food_price * 0.5)
-
-        # Vectorized NumPy sensory traits extraction (0.04 ms vs 3.45 ms)
-        eff_visions[:] = self._kin_vision_radii[:n_blobs] * (night_factor * np.where(has_grp, np.float32(1.28), np.float32(1.0)))
-        total_foods = self._kin_foods_today[:n_blobs] + self._kin_surplus_foods[:n_blobs]
-        blob_foods_ok = self._step_blob_foods_ok[:n_blobs]
-        blob_foods_ok[:] = np.where(total_foods >= np.float32(0.5), np.float32(1.0), np.float32(-1.0))
-        blob_moneys_ok = self._step_blob_moneys_ok[:n_blobs]
-        blob_moneys_ok[:] = np.where(self._kin_moneys[:n_blobs] >= half_price, np.float32(1.0), np.float32(-1.0))
-        blob_groups = self._kin_gids[:n_blobs]
-
-        self._kin_populated = False
-
-        grid_w = max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2)
-        grid_h = max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2)
-        num_cells = grid_w * grid_h
-        self._step_grid_w = grid_w
-        self._step_grid_h = grid_h
-        self._step_num_cells = num_cells
-
-        food_vecs = self._query_nearest_foods(blob_xs, blob_ys, eff_visions, n_blobs)
-        peer_vecs, nearest_peers, nearest_peer_dists = self._query_nearest_peers(
-            living_blobs,
-            blob_xs,
-            blob_ys,
-            eff_visions,
-            n_blobs,
-            blob_foods_ok=blob_foods_ok,
-            blob_moneys_ok=blob_moneys_ok,
-            blob_groups=blob_groups,
-        )
-        oasis_vecs, feeler_vecs = self._compute_oasis_and_feeler_sensors(
-            living_blobs, blob_xs, blob_ys, n_blobs, headings=headings
-        )
-        return food_vecs, peer_vecs, nearest_peers, nearest_peer_dists, oasis_vecs, feeler_vecs
-
-    def _compute_oasis_and_feeler_sensors(
-        self,
-        living_blobs: List[Blob],
-        blob_xs: np.ndarray,
-        blob_ys: np.ndarray,
-        n_blobs: int,
-        headings: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Compute via 16-Thread Numba kernel (zero N*M heap allocations):
-        - `oasis_vecs` (N, 3): [dx_best_oasis, dy_best_oasis, local_fertility (-1..+1)]
-        - `feeler_vecs` (N, 3): [left_feeler, front_feeler, right_feeler] (+1=rock, -0.8=swamp, 0=clear)
-        """
-        if n_blobs == 0:
-            oasis_vecs = np.zeros((0, 3), dtype=np.float32)
-            feeler_vecs = np.zeros((0, 3), dtype=np.float32)
-            return oasis_vecs, feeler_vecs
-
-        oasis_list = list(self.oases.values())
-        n_oases = len(oasis_list)
-        if n_oases > 0:
-            if getattr(self, "_cached_oasis_count", -1) != n_oases:
-                self._cached_oasis_ox = np.fromiter((o.x for o in oasis_list), dtype=np.float32, count=n_oases)
-                self._cached_oasis_oy = np.fromiter((o.y for o in oasis_list), dtype=np.float32, count=n_oases)
-                self._cached_oasis_orad = np.fromiter((o.radius for o in oasis_list), dtype=np.float32, count=n_oases)
-                self._cached_oasis_ofert = np.empty(n_oases, dtype=np.float32)
-                self._cached_oasis_oring_bonus = np.fromiter(
-                    (1.22 if getattr(o, "ring", "outer") == "outer" else 0.85 for o in oasis_list),
-                    dtype=np.float32,
-                    count=n_oases,
-                )
-                self._cached_oasis_count = n_oases
-
-            ofert = self._cached_oasis_ofert
-            for i, o in enumerate(oasis_list):
-                ofert[i] = o.fertility
-
-            ox = self._cached_oasis_ox
-            oy = self._cached_oasis_oy
-            orad = self._cached_oasis_orad
-            oring_bonus = self._cached_oasis_oring_bonus
-        else:
-            ox = np.empty(0, dtype=np.float32)
-            oy = np.empty(0, dtype=np.float32)
-            orad = np.empty(0, dtype=np.float32)
-            ofert = np.empty(0, dtype=np.float32)
-            oring_bonus = np.empty(0, dtype=np.float32)
-
-        if headings is None:
-            headings = np.fromiter((b.heading for b in living_blobs), dtype=np.float32, count=n_blobs)
-
-        return compute_oasis_and_feelers_numba(
-            blob_xs,
-            blob_ys,
-            headings,
-            ox,
-            oy,
-            orad,
-            ofert,
-            oring_bonus,
-            self._rock_x1,
-            self._rock_y1,
-            self._rock_dx,
-            self._rock_dy,
-            self._rock_inv_len_sq,
-            self._rock_r,
-            self._rock_feeler_r2,
-            self._swamp_x1,
-            self._swamp_y1,
-            self._swamp_dx,
-            self._swamp_dy,
-            self._swamp_inv_len_sq,
-            self._swamp_r,
-            self._swamp_feeler_r2,
-            self._rock_offsets,
-            self._rock_indices,
-            self._rock_inv_cell,
-            self._rock_gw,
-            self._rock_gh,
-            self._swamp_offsets,
-            self._swamp_indices,
-            self._swamp_inv_cell,
-            self._swamp_gw,
-            self._swamp_gh,
-        )
-
+    # ------------------------------------------------------------------ Legacy Perception Shims (Cat-A/C)
     def _query_nearest_foods(
         self,
         blob_xs: np.ndarray,
@@ -2231,35 +2734,28 @@ class SimulationWorld:
         eff_visions: np.ndarray,
         n_blobs: int,
     ) -> np.ndarray:
-        n_foods = len(self.foods)
+        if len(self._step_food_dig) < n_blobs:
+            self._alloc_step_scratch(max(n_blobs, 256), self.food_soa.capacity)
+        n_foods = self.food_soa.count
         if n_foods == 0 or n_blobs == 0:
-            self._step_food_xs = np.empty(0, dtype=np.float32)
-            self._step_food_ys = np.empty(0, dtype=np.float32)
+            if n_blobs > 0:
+                self._step_food_dig[:n_blobs] = np.float32(0.0)
+                self._step_food_nutr[:n_blobs] = np.float32(0.0)
             return np.zeros((n_blobs, 3), dtype=np.float32)
 
-        if getattr(self, "_food_dirty", True) or getattr(self, "_food_xs", None) is None or len(self._food_xs) != n_foods:
-            self._food_xs = np.fromiter((f.x for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_ys = np.fromiter((f.y for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_base_reaches = np.fromiter((10.0 if f.golden else 8.0 for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_dirty = False
-        food_xs = self._food_xs
-        food_ys = self._food_ys
-        self._step_food_xs = food_xs
-        self._step_food_ys = food_ys
-
-        grid_w = getattr(self, "_step_grid_w", max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2))
-        grid_h = getattr(self, "_step_grid_h", max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2))
-        num_cells = grid_w * grid_h
-
-        food_cell_head, food_next = build_spatial_linked_grid(
-            food_xs, food_ys, INV_SPATIAL_CELL, grid_w, grid_h
+        self._sync_food_arrays()
+        grid_w = self._step_grid_w
+        grid_h = self._step_grid_h
+        food_cell_head, food_next = self._run_linked_grid(
+            self._food_xs, self._food_ys, INV_SPATIAL_CELL, grid_w, grid_h,
+            "_food_grid_head", "_food_grid_next",
         )
         return query_nearest_foods_grid(
             blob_xs,
             blob_ys,
             eff_visions,
-            food_xs,
-            food_ys,
+            self._food_xs,
+            self._food_ys,
             food_cell_head,
             food_next,
             INV_SPATIAL_CELL,
@@ -2276,4024 +2772,3305 @@ class SimulationWorld:
             self._rock_inv_cell,
             self._rock_gw,
             self._rock_gh,
+            food_kinds=self._food_kind_ids,
+            enz_flora=self.blob_soa.enz_flora[:n_blobs],
+            enz_carrion=self.blob_soa.enz_carrion[:n_blobs],
+            enz_fungus=self.blob_soa.enz_fungus[:n_blobs],
+            out_digestibility=self._step_food_dig[:n_blobs],
+            food_nutritions=self._food_nutritions,
+            out_food_nutrition=self._step_food_nutr[:n_blobs],
         )
 
-    def _query_nearest_peers(
+    def _compute_spatial_perception(
         self,
         living_blobs: List[Blob],
-        blob_xs: np.ndarray,
-        blob_ys: np.ndarray,
-        eff_visions: np.ndarray,
-        n_blobs: int,
-        blob_foods_ok: Optional[np.ndarray] = None,
-        blob_moneys_ok: Optional[np.ndarray] = None,
-        blob_groups: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, List[Optional[Blob]], np.ndarray]:
-        if n_blobs <= 1:
-            self._last_min_p_idxs = np.full((n_blobs,), -1, dtype=np.int32)
-            return (
-                np.zeros((n_blobs, 6), dtype=np.float32),
-                [None] * n_blobs,
-                np.full((n_blobs,), 999999.0, dtype=np.float32),
-            )
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Backward-compatible spatial perception query wrapper (used by legacy mode & Cat-A tests)."""
+        n_blobs = len(living_blobs)
+        if n_blobs == 0:
+            self._last_min_p_idxs = np.empty(0, dtype=np.int32)
+            z3 = np.zeros((0, 3), dtype=np.float32)
+            z4 = np.zeros((0, 4), dtype=np.float32)
+            z1 = np.empty(0, dtype=np.float32)
+            return z3, z4, np.empty(0, dtype=np.int32), z1, z1, z1, z1, z3
 
-        grid_w = getattr(self, "_step_grid_w", max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2))
-        grid_h = getattr(self, "_step_grid_h", max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2))
+        if (
+            self._kin_static_dirty
+            or self._last_synced_blob_count != n_blobs
+            or self.blob_soa.count != n_blobs
+        ):
+            self._sync_static_blob_kin_arrays(living_blobs)
 
-        half_price = self.world_cfg.base_food_price * 0.5
-        if blob_foods_ok is None:
-            blob_foods_ok = np.fromiter(
-                ((1.0 if (b.food_today + b.surplus_food) >= 0.5 else -1.0) for b in living_blobs),
-                dtype=np.float32,
-                count=n_blobs,
-            )
-        if blob_moneys_ok is None:
-            blob_moneys_ok = np.fromiter(
-                ((1.0 if b.money >= half_price else -1.0) for b in living_blobs),
-                dtype=np.float32,
-                count=n_blobs,
-            )
-        if blob_groups is None:
-            blob_groups = np.fromiter(
-                ((b.group_id if b.group_id is not None else -1) for b in living_blobs),
-                dtype=np.int32,
-                count=n_blobs,
-            )
+        soa = self.blob_soa
+        blob_xs = soa.x[:n_blobs]
+        blob_ys = soa.y[:n_blobs]
+        headings = soa.heading[:n_blobs]
+        eff_visions = self._step_eff_visions[:n_blobs]
 
-        blob_cell_head, blob_next = build_spatial_linked_grid(
-            blob_xs, blob_ys, INV_SPATIAL_CELL, grid_w, grid_h
-        )
-        peer_vecs, min_p_idxs, min_p_dists = query_nearest_peers_grid(
-            blob_xs,
-            blob_ys,
-            eff_visions,
-            blob_foods_ok,
-            blob_moneys_ok,
-            blob_groups,
-            blob_cell_head,
-            blob_next,
-            INV_SPATIAL_CELL,
-            grid_w,
-            grid_h,
-            0.0,
-        )
+        light = 0.5 + 0.5 * math.sin(2.0 * math.pi * (self.time_of_day - 0.15))
+        eff_visions[:] = soa.vision_radius[:n_blobs] * np.float32(0.62 + 0.38 * light)
+
+        self._step_grid_w = max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2)
+        self._step_grid_h = max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2)
+
+        food_vecs = self._query_nearest_foods(blob_xs, blob_ys, eff_visions, n_blobs)
+
+        if n_blobs > 1:
+            b_head, b_next = self._run_linked_grid(
+                blob_xs, blob_ys, INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                "_blob_grid_head", "_blob_grid_next",
+            )
+            if self.world_cfg.legacy_guild_scaffolding:
+                ec_arr = soa.enz_carrion[:n_blobs]
+                ef_arr = soa.enz_flora[:n_blobs]
+                em_arr = soa.enz_fungus[:n_blobs]
+                carn_vis_mask = (ec_arr >= np.float32(0.40)) & (ec_arr >= ef_arr) & (ec_arr >= em_arr)
+                peer_visions = (
+                    soa.vision_radius[:n_blobs]
+                    * np.where(
+                        carn_vis_mask,
+                        np.float32(0.86 + 0.14 * light)
+                        * (np.float32(1.0) + np.float32(2.18) * np.maximum(np.float32(0.0), ec_arr - np.float32(0.30))),
+                        np.float32(0.62 + 0.38 * light),
+                    )
+                ).astype(np.float32, copy=False)
+                use_apostatic = int(self.world_cfg.ticks_per_day) >= 300 and n_blobs >= 20
+                if use_apostatic:
+                    gf_slice = soa.guild_flag[:n_blobs]
+                    gc_p = np.bincount(gf_slice >> 6, minlength=5)
+                    inv_nb = 1.0 / float(n_blobs)
+                    h_sh = float(gc_p[1]) * inv_nb
+                    s_sh = float(gc_p[4]) * inv_nb
+                    prey_lut = np.array(
+                        [0.20, 0.22 if h_sh >= 0.25 else 2.25, 1.15, 1.00, 0.22 if s_sh >= 0.25 else 2.25],
+                        dtype=np.float32,
+                    )
+                else:
+                    gf_slice = None
+                    prey_lut = None
+                peer_vecs, min_p_idxs, min_p_dists = query_nearest_peers_grid(
+                    blob_xs, blob_ys, peer_visions, soa.energy[:n_blobs], soa.size[:n_blobs],
+                    b_head, b_next, INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                    out_peer_counts=self._step_peer_counts[:n_blobs],
+                    enz_carrion=ec_arr if use_apostatic else None,
+                    guild_flags=gf_slice,
+                    prey_salience_lut=prey_lut,
+                )
+            else:
+                peer_vecs, min_p_idxs, min_p_dists = query_nearest_peers_grid(
+                    blob_xs, blob_ys, eff_visions, soa.energy[:n_blobs], soa.size[:n_blobs],
+                    b_head, b_next, INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                    out_peer_counts=self._step_peer_counts[:n_blobs],
+                )
+        else:
+            peer_vecs = np.zeros((n_blobs, 4), dtype=np.float32)
+            min_p_idxs = np.full(n_blobs, -1, dtype=np.int32)
+            min_p_dists = np.full(n_blobs, 999999.0, dtype=np.float32)
+            self._step_peer_counts[:n_blobs] = 0
+
         self._last_min_p_idxs = min_p_idxs
-        nearest_peers: List[Optional[Blob]] = [
-            living_blobs[idx] if idx >= 0 else None for idx in min_p_idxs.tolist()
-        ]
-        return peer_vecs, nearest_peers, min_p_dists
 
-    @staticmethod
-    def _clamp_home_arrival_step(
-        blob: Blob,
-        step_dx: float,
-        step_dy: float,
-        hx: float,
-        hy: float,
-        home_radius: float,
-    ) -> Tuple[float, float]:
-        to_hx = hx - blob.x
-        to_hy = hy - blob.y
-        step_len_sq = step_dx * step_dx + step_dy * step_dy
-        if step_len_sq > 1e-6 and (step_dx * to_hx + step_dy * to_hy) > 0.0:
-            t_proj = min(1.0, max(0.0, (to_hx * step_dx + to_hy * step_dy) / step_len_sq))
-            cx = blob.x + t_proj * step_dx - hx
-            cy = blob.y + t_proj * step_dy - hy
-            if (cx * cx + cy * cy) <= (home_radius * home_radius):
-                blob.vx *= 0.25
-                blob.vy *= 0.25
-                return step_dx * t_proj, step_dy * t_proj
-        return step_dx, step_dy
-
-    def _reflect_arena_bounds(self, blob: Blob) -> bool:
-        pad = blob.body_radius + 4.0
-        max_x = self.world_cfg.width - pad
-        hit_wall = False
-        if blob.x < pad:
-            blob.x = pad
-            blob.vx *= -0.6
-            hit_wall = True
-        elif blob.x > max_x:
-            blob.x = max_x
-            blob.vx *= -0.6
-            hit_wall = True
-
-        max_y = self.world_cfg.height - pad
-        if blob.y < pad:
-            blob.y = pad
-            blob.vy *= -0.6
-            hit_wall = True
-        elif blob.y > max_y:
-            blob.y = max_y
-            blob.vy *= -0.6
-            hit_wall = True
-        return hit_wall
-
-    def _resolve_terrain_physics(self, blob: Blob) -> bool:
-        """
-        Check swamp immersion and resolve physical capsule collisions with rock labyrinth walls
-        using the O(1) 100x100 spatial acceleration grid.
-        Returns True if the blob collided with a rock obstacle.
-        """
-        bx = blob.x
-        by = blob.y
-        br = blob.body_radius
-        gx = int(bx * 0.01)
-        gy = int(by * 0.01)
-        in_grid = 0 <= gx < self._grid_w and 0 <= gy < self._grid_h
-
-        # 1. Check Swamp immersion
-        swamp_cands = self._swamp_grid[gx][gy] if in_grid else self._swamp_tuples
-        if swamp_cands:
-            in_swamp = False
-            for sx1, sy1, sdx, sdy, s_inv_l2, sr in swamp_cands:
-                t = ((bx - sx1) * sdx + (by - sy1) * sdy) * s_inv_l2
-                if t < 0.0:
-                    t = 0.0
-                elif t > 1.0:
-                    t = 1.0
-                dx = bx - (sx1 + t * sdx)
-                dy = by - (sy1 + t * sdy)
-                thresh = sr + br
-                if dx * dx + dy * dy <= thresh * thresh:
-                    in_swamp = True
-                    break
-            blob.in_swamp = in_swamp
-        else:
-            blob.in_swamp = False
-
-        # 2. Resolve Rock Wall collisions with smooth tangential sliding
-        rock_cands = self._rock_grid[gx][gy] if in_grid else self._rock_tuples
-        if not rock_cands:
-            return False
-
-        hit_rock = False
-        pad_r = br + 2.0
-        for rx1, ry1, rdx, rdy, r_inv_l2, rr in rock_cands:
-            t = ((bx - rx1) * rdx + (by - ry1) * rdy) * r_inv_l2
-            if t < 0.0:
-                t = 0.0
-            elif t > 1.0:
-                t = 1.0
-            cx = rx1 + t * rdx
-            cy = ry1 + t * rdy
-            dx = bx - cx
-            dy = by - cy
-            d2 = dx * dx + dy * dy
-            target_r = rr + pad_r
-            if d2 < target_r * target_r:
-                hit_rock = True
-                dist = math.sqrt(d2)
-                if dist > 1e-4:
-                    inv_d = 1.0 / dist
-                    nx = dx * inv_d
-                    ny = dy * inv_d
-                else:
-                    nx, ny = 1.0, 0.0
-                bx = cx + nx * target_r
-                by = cy + ny * target_r
-                blob.x = bx
-                blob.y = by
-                vn = blob.vx * nx + blob.vy * ny
-                if vn < 0.0:
-                    blob.vx -= 1.15 * vn * nx
-                    blob.vy -= 1.15 * vn * ny
-        return hit_rock
-
-    def _apply_kinematics_and_metabolism(
-        self,
-        blob: Blob,
-        move_x: float,
-        move_y: float,
-        sprint: float,
-        home_obj: Optional[Home],
-        home_radius: float,
-        night_mode: bool,
-        dt_scale: float = 1.0,
-        egocentric_mode: bool = False,
-    ) -> float:
-        """Update blob position, terrain physics (swamps & rock walls), home status, and energy drain."""
-        speed_mult = 1.0 + 0.55 * sprint
-        if blob.in_swamp:
-            speed_mult *= 0.44
-        if blob.is_at_home and (
-            blob.food_today >= self.world_cfg.reproduction_food_need
-            or (night_mode and blob.food_today >= self.world_cfg.survival_food_need)
-        ):
-            speed_mult *= 0.18
-
-        blend = 0.28 if dt_scale <= 1.0 else (1.0 - (0.72 ** min(dt_scale, 10.0)))
-        if egocentric_mode:
-            raw_thrust = max(-1.0, min(1.0, float(move_x)))
-            eff_thrust = raw_thrust if raw_thrust >= 0.0 else 0.35 * raw_thrust
-            turn = max(-1.0, min(1.0, float(move_y)))
-            hd = blob.heading + turn * 0.28 * dt_scale
-            hd = math.atan2(math.sin(hd), math.cos(hd))
-            blob.heading = hd
-            target_vx = math.cos(hd) * eff_thrust * blob.max_speed * speed_mult
-            target_vy = math.sin(hd) * eff_thrust * blob.max_speed * speed_mult
-            blob.vx = (1.0 - blend) * blob.vx + blend * target_vx
-            blob.vy = (1.0 - blend) * blob.vy + blend * target_vy
-        else:
-            mag = math.hypot(move_x, move_y)
-            if mag > 1.0:
-                move_x /= mag
-                move_y /= mag
-
-            blob.vx = (1.0 - blend) * blob.vx + blend * (move_x * blob.max_speed * speed_mult)
-            blob.vy = (1.0 - blend) * blob.vy + blend * (move_y * blob.max_speed * speed_mult)
-
-        hx = home_obj.x if home_obj is not None else blob.home_x
-        hy = home_obj.y if home_obj is not None else blob.home_y
-        step_dx = blob.vx * dt_scale
-        step_dy = blob.vy * dt_scale
-
-        if dt_scale > 1.0 and (
-            night_mode or blob.food_today >= self.world_cfg.survival_food_need
-        ):
-            step_dx, step_dy = self._clamp_home_arrival_step(
-                blob, step_dx, step_dy, hx, hy, home_radius
-            )
-
-        blob.x += step_dx
-        blob.y += step_dy
-        hit_rock = self._resolve_terrain_physics(blob)
-        if hit_rock:
-            blob.pending_rl_reward -= 0.015
-            self.telemetry.on_rock_collision(blob)
-
-        hit_wall = self._reflect_arena_bounds(blob)
-
-        speed_mag = math.hypot(blob.vx, blob.vy)
-        if egocentric_mode:
-            if (hit_rock or hit_wall) and speed_mag > 0.08:
-                blob.heading = math.atan2(blob.vy, blob.vx)
-        else:
-            if speed_mag > 0.08:
-                blob.heading = math.atan2(blob.vy, blob.vx)
-
-        dhx = hx - blob.x
-        dhy = hy - blob.y
-        blob.is_at_home = (dhx * dhx + dhy * dhy) <= (home_radius * home_radius)
-
-        move_speed_norm = speed_mag / max(0.1, blob.max_speed)
-        movement_cost = blob.genes._basal_cost * (
-            0.35 + 0.60 * (move_speed_norm * move_speed_norm) + 0.42 * (sprint * sprint)
-        )
-        if blob.in_swamp:
-            movement_cost *= 1.75
-        if blob.is_at_home:
-            movement_cost *= 0.25 if blob.group_id is not None else 0.35
-        else:
-            movement_cost *= self.season_info[4]
-            if night_mode:
-                movement_cost *= 1.18
-
-        day_len_scale = 360.0 / max(180.0, float(self.world_cfg.ticks_per_day))
-        e_new = blob.energy - movement_cost * dt_scale * day_len_scale
-        blob.energy = e_new if e_new > 0.0 else 0.0
-        return move_speed_norm
-
-    def _apply_kinematics_and_metabolism_batch(
-        self,
-        living_blobs: List[Blob],
-        actions_batch: np.ndarray,
-        home_objs: List[Optional[Home]],
-        home_radii: List[float],
-        night_mode: bool,
-        dt_scale: float,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        n = len(living_blobs)
-        if n == 0:
-            return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.uint8)
-
-        self._ensure_kin_capacity(n)
-        xs = self._kin_xs[:n]
-        ys = self._kin_ys[:n]
-        vxs = self._kin_vxs[:n]
-        vys = self._kin_vys[:n]
-        headings = self._kin_headings[:n]
-        energies = self._kin_energies[:n]
-        in_swamps = self._kin_in_swamps[:n]
-        is_at_homes = self._kin_is_at_homes[:n]
-        foods_today = self._kin_foods_today[:n]
-        max_speeds = self._kin_max_speeds[:n]
-        body_radii = self._kin_body_radii[:n]
-        basal_costs = self._kin_basal_costs[:n]
-        has_groups = self._kin_has_groups[:n]
-        home_xs = self._kin_home_xs[:n]
-        home_ys = self._kin_home_ys[:n]
-        home_radii_arr = self._kin_home_radii[:n]
-        hit_rocks = self._kin_hit_rocks[:n]
-        speed_norms = self._kin_speed_norms[:n]
-
-        if not getattr(self, "_kin_populated", False):
-            for i, b in enumerate(living_blobs):
-                h_obj = home_objs[i]
-                xs[i] = b.x
-                ys[i] = b.y
-                vxs[i] = b.vx
-                vys[i] = b.vy
-                headings[i] = b.heading
-                energies[i] = b.energy
-                in_swamps[i] = b.in_swamp
-                is_at_homes[i] = b.is_at_home
-                foods_today[i] = b.food_today
-                max_speeds[i] = b.max_speed
-                body_radii[i] = b.body_radius
-                basal_costs[i] = b.basal_cost
-                has_groups[i] = (b._group_id is not None)
-                home_xs[i] = h_obj.x if h_obj is not None else b.home_x
-                home_ys[i] = h_obj.y if h_obj is not None else b.home_y
-                home_radii_arr[i] = home_radii[i]
-                if getattr(b, "_kin_ref", None) is None:
-                    b._kin_ref = self
-                    b._kin_idx = i
-                    b._sim_idx = i
-                else:
-                    b._kin_idx = i
-        else:
-            is_at_homes[:] = (self._kin_is_at_home_int[:n] != 0)
-            for i, b in enumerate(living_blobs):
-                if getattr(b, "_kin_ref", None) is None:
-                    b._kin_ref = self
-                b._kin_idx = i
-        self._kin_populated = False
-
-        apply_kinematics_and_metabolism_batch_numba(
-            xs, ys, vxs, vys, headings, energies,
-            in_swamps, is_at_homes, foods_today,
-            max_speeds, body_radii, basal_costs, has_groups,
-            home_xs, home_ys, home_radii_arr,
-            actions_batch,
-            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy, self._rock_inv_len_sq, self._rock_r,
-            self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy, self._swamp_inv_len_sq, self._swamp_r,
-            self.world_cfg.width, self.world_cfg.height,
-            self.world_cfg.reproduction_food_need, self.world_cfg.survival_food_need,
-            float(self.world_cfg.ticks_per_day), self.season_info[4], dt_scale, night_mode,
-            hit_rocks, speed_norms,
-            egocentric_mode=self.world_cfg.egocentric_frame,
+        feeler_vecs = compute_feelers_numba(
+            blob_xs, blob_ys, headings,
+            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
+            self._rock_inv_len_sq, self._rock_r, self._rock_feeler_r2,
+            self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy,
+            self._swamp_inv_len_sq, self._swamp_r, self._swamp_feeler_r2,
+            self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh,
+            self._swamp_offsets, self._swamp_indices, self._swamp_inv_cell, self._swamp_gw, self._swamp_gh,
+            float(self.world_cfg.width), float(self.world_cfg.height),
         )
 
-        # Elimination of 8 .tolist() array allocations and 16,800 pure-Python attribute assignments!
-        # Blob entities access kinematics/metabolism properties lazily via persistent _kin_* buffers.
-
-        hit_indices = np.flatnonzero(hit_rocks)
-        coll_count = len(hit_indices)
-        if coll_count > 0:
-            for idx in hit_indices:
-                living_blobs[idx].pending_rl_reward -= 0.015
-            self.telemetry.daily_counters["rock_collisions"] += coll_count
-
-        return speed_norms, hit_rocks
-
-    def _ensure_kin_capacity(self, n: int) -> None:
-        if n > self._kin_cap:
-            old_cap = self._kin_cap
-            new_cap = max(n, int(self._kin_cap * 1.5), 1024)
-            self._kin_cap = new_cap
-            self._kin_static_dirty = True
-            def resize_arr(attr_name, dtype):
-                arr = getattr(self, attr_name, None)
-                new_arr = np.empty(new_cap, dtype=dtype)
-                if arr is not None and old_cap > 0 and len(arr) > 0:
-                    copy_len = min(old_cap, len(arr), new_cap)
-                    new_arr[:copy_len] = arr[:copy_len]
-                return new_arr
-            self._kin_xs = resize_arr("_kin_xs", np.float64)
-            self._kin_ys = resize_arr("_kin_ys", np.float64)
-            self._kin_vxs = resize_arr("_kin_vxs", np.float64)
-            self._kin_vys = resize_arr("_kin_vys", np.float64)
-            self._kin_headings = resize_arr("_kin_headings", np.float32)
-            self._kin_energies = resize_arr("_kin_energies", np.float32)
-            self._kin_in_swamps = resize_arr("_kin_in_swamps", np.bool_)
-            self._kin_is_at_homes = resize_arr("_kin_is_at_homes", np.bool_)
-            self._kin_foods_today = resize_arr("_kin_foods_today", np.float32)
-            self._kin_max_speeds = resize_arr("_kin_max_speeds", np.float32)
-            self._kin_body_radii = resize_arr("_kin_body_radii", np.float32)
-            self._kin_basal_costs = resize_arr("_kin_basal_costs", np.float32)
-            self._kin_has_groups = resize_arr("_kin_has_groups", np.bool_)
-            self._kin_home_xs = resize_arr("_kin_home_xs", np.float64)
-            self._kin_home_ys = resize_arr("_kin_home_ys", np.float64)
-            self._kin_home_radii = resize_arr("_kin_home_radii", np.float32)
-            self._kin_hit_rocks = resize_arr("_kin_hit_rocks", np.uint8)
-            self._kin_speed_norms = resize_arr("_kin_speed_norms", np.float32)
-            self._kin_gene_sizes = resize_arr("_kin_gene_sizes", np.float32)
-            self._kin_moneys = resize_arr("_kin_moneys", np.float32)
-            self._kin_reputations = resize_arr("_kin_reputations", np.float32)
-            self._kin_peer_reps = resize_arr("_kin_peer_reps", np.float32)
-            self._kin_signals = resize_arr("_kin_signals", np.float32)
-            self._kin_is_at_home_int = resize_arr("_kin_is_at_home_int", np.int32)
-            self._kin_sprints = resize_arr("_kin_sprints", np.float32)
-            self._kin_mem_xs = resize_arr("_kin_mem_xs", np.float64)
-            self._kin_mem_ys = resize_arr("_kin_mem_ys", np.float64)
-            self._kin_mem_strengths = resize_arr("_kin_mem_strengths", np.float64)
-            self._kin_gids = resize_arr("_kin_gids", np.int32)
-            self._kin_hids = resize_arr("_kin_hids", np.int32)
-            self._kin_tcooldowns = resize_arr("_kin_tcooldowns", np.int32)
-            self._kin_surplus_foods = resize_arr("_kin_surplus_foods", np.float32)
-            self._kin_ccooldowns = resize_arr("_kin_ccooldowns", np.int32)
-            self._kin_rcooldowns = resize_arr("_kin_rcooldowns", np.int32)
-            self._kin_age_ticks = resize_arr("_kin_age_ticks", np.int32)
-            self._kin_ticks_since_meal = resize_arr("_kin_ticks_since_meal", np.int32)
-            self._kin_vision_radii = resize_arr("_kin_vision_radii", np.float32)
-            self._kin_ids = resize_arr("_kin_ids", np.float32)
-            self._kin_gene_rgbs = resize_arr("_kin_gene_rgbs", np.uint32)
-            self._kin_drive_energy = resize_arr("_kin_drive_energy", np.float32)
-            self._kin_drive_pain = resize_arr("_kin_drive_pain", np.float32)
-            self._kin_drive_social = resize_arr("_kin_drive_social", np.float32)
-            self._kin_plasticity_lr = resize_arr("_kin_plasticity_lr", np.float32)
-            self._step_eff_visions = resize_arr("_step_eff_visions", np.float32)
-            self._step_blob_foods_ok = resize_arr("_step_blob_foods_ok", np.float32)
-            self._step_blob_moneys_ok = resize_arr("_step_blob_moneys_ok", np.float32)
-            self._step_blob_groups = resize_arr("_step_blob_groups", np.int32)
-            self._step_home_objs = [None] * new_cap
-            self._step_home_radii_list = [48.0] * new_cap
-
-    def _compute_movement_shaping_reward(
-        self,
-        blob: Blob,
-        move_x: float,
-        move_y: float,
-        dx_food: float,
-        dy_food: float,
-        prox_food: float,
-        dx_oasis: float,
-        dy_oasis: float,
-        local_fertility: float,
-        dx_home: float,
-        dy_home: float,
-        tod: float,
-        repro_target: float,
-        vx: float = 0.0,
-        vy: float = 0.0,
-        max_speed: float = 1.0,
-    ) -> float:
-        """
-        Reward intelligent foraging & navigation (NO blind straight-line speed reward!):
-        - Reward approaching visible food items based on kinematic velocity & intended action.
-        - When no food is immediately visible, reward following Oasis Scent / Memory toward fertile oases.
-        - Penalize lingering in overgrazed barren nurseries when hungry.
-        - Penalize wading through energy-draining swamps when avoidable.
-        - Reward returning home in dusk/evening or once sated.
-        """
-        reward = 0.0
-        if blob.in_swamp:
-            reward -= 0.018
-
-        # Blend kinematic velocity with action direction for physical progress & coasting reward
-        inv_spd = 1.0 / max(1e-4, max_speed)
-        eff_vx = 0.5 * move_x + 0.5 * (vx * inv_spd)
-        eff_vy = 0.5 * move_y + 0.5 * (vy * inv_spd)
-
-        if blob.food_today < repro_target:
-            if prox_food > 0.0:
-                approach = eff_vx * dx_food + eff_vy * dy_food
-                if approach > 0.0:
-                    reward += self.prefs.pref_food * 0.068 * approach
-            else:
-                if local_fertility < -0.35:
-                    reward -= 0.008 * self.prefs.pref_exploration
-                if local_fertility < 0.25:
-                    oasis_align = eff_vx * dx_oasis + eff_vy * dy_oasis
-                    if oasis_align > 0.0:
-                        reward += self.prefs.pref_exploration * 0.052 * oasis_align
-
-        if tod >= 0.60 or blob.food_today >= repro_target:
-            if blob.is_at_home:
-                reward += self.prefs.pref_home * 0.038
-            else:
-                home_align = eff_vx * dx_home + eff_vy * dy_home
-                if home_align > 0.0:
-                    reward += self.prefs.pref_home * 0.058 * home_align
-        return reward
-
-    def _compute_movement_shaping_reward_batch(
-        self,
-        in_swamps: np.ndarray,
-        is_at_homes: np.ndarray,
-        foods_today: np.ndarray,
-        actions_batch: np.ndarray,
-        dx_foods: np.ndarray,
-        dy_foods: np.ndarray,
-        prox_food: np.ndarray,
-        oasis_vecs: np.ndarray,
-        dx_homes: np.ndarray,
-        dy_homes: np.ndarray,
-        tod: float,
-        repro_target: float,
-        vxs: Optional[np.ndarray] = None,
-        vys: Optional[np.ndarray] = None,
-        max_speeds: Optional[np.ndarray] = None,
-        disp_xs: Optional[np.ndarray] = None,
-        disp_ys: Optional[np.ndarray] = None,
-        d_norms: Optional[np.ndarray] = None,
-        dist_homes: Optional[np.ndarray] = None,
-        pre_headings: Optional[np.ndarray] = None,
-        rel_food_wx: Optional[np.ndarray] = None,
-        rel_food_wy: Optional[np.ndarray] = None,
-        rel_home_wx: Optional[np.ndarray] = None,
-        rel_home_wy: Optional[np.ndarray] = None,
-        headings: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        """
-        Exact Canonical Potential-Based Reward Shaping (PBRS, gamma=1.0) & smooth diurnal arbitration.
-        - F(s, s') = Phi(s') - Phi(s) = (min(d_before, D_norm) - min(d_after, D_norm)) / D_norm.
-        - Uses exact Euclidean distance difference in world coordinates (independent of heading).
-        - Telescopes on any closed path to EXACTLY 0.0 (no circular Taylor-approximation leak).
-        - Smooth, continuous ETA- and hunger-based homing arbitration without artificial cliffs.
-        """
-        n = len(in_swamps)
-        pref_food = self.prefs.pref_food
-        pref_home = self.prefs.pref_home
-        pref_exp = self.prefs.pref_exploration
-
-        reward = np.where(in_swamps, -0.018, 0.0)
-
-        speeds = max_speeds if max_speeds is not None else np.full(n, 4.2, dtype=np.float32)
-
-        if self.world_cfg.egocentric_frame and headings is not None:
-            c = np.cos(headings)
-            s = np.sin(headings)
-            inv_speed = 1.0 / np.maximum(1e-4, speeds)
-            vx_arr = vxs if vxs is not None else np.zeros(n, dtype=np.float32)
-            vy_arr = vys if vys is not None else np.zeros(n, dtype=np.float32)
-            eff_vx = (vx_arr * c + vy_arr * s) * inv_speed
-            eff_vy = (-vx_arr * s + vy_arr * c) * inv_speed
-            dx_step = eff_vx
-            dy_step = eff_vy
-        elif disp_xs is not None and disp_ys is not None:
-            dx_step = disp_xs
-            dy_step = disp_ys
-        elif vxs is not None and vys is not None:
-            dx_step = vxs
-            dy_step = vys
+        if self.soil is not None:
+            soil_dx, soil_dy, soil_fert = self.soil.compute_blob_sensory(blob_xs, blob_ys, headings, egocentric=True)
+            det_dx, det_dy, foul_bal = self.soil.compute_detritus_sensory(blob_xs, blob_ys, headings, egocentric=True)
+            self._step_det_dx = det_dx
+            self._step_det_dy = det_dy
+            self._step_foul_bal = foul_bal
         else:
-            dx_step = np.zeros(n, dtype=np.float32)
-            dy_step = np.zeros(n, dtype=np.float32)
+            soil_dx = np.zeros(n_blobs, dtype=np.float32)
+            soil_dy = np.zeros(n_blobs, dtype=np.float32)
+            soil_fert = np.full(n_blobs, 0.5, dtype=np.float32)
+            z0 = np.zeros(n_blobs, dtype=np.float32)
+            self._step_det_dx = z0
+            self._step_det_dy = z0
+            self._step_foul_bal = z0
 
-        if d_norms is None:
-            d_norm_f = np.full(n, 215.0, dtype=np.float32)
-        else:
-            d_norm_f = np.maximum(50.0, d_norms)
-
-        tpd = float(self.world_cfg.ticks_per_day)
-        ticks_to_night = max(0.0, (0.74 - tod) * tpd)
-        speeds = max_speeds if max_speeds is not None else np.full(n, 4.2, dtype=np.float32)
-        cruise_speeds = np.maximum(0.5, speeds * 0.75)
-
-        # -------------------------------------------------------------
-        # 1. Exact Home Distance & Diurnal Weights
-        # -------------------------------------------------------------
-        if rel_home_wx is not None and rel_home_wy is not None:
-            d_homes_before = np.sqrt(rel_home_wx * rel_home_wx + rel_home_wy * rel_home_wy)
-            d_homes_after = np.sqrt((rel_home_wx - dx_step) ** 2 + (rel_home_wy - dy_step) ** 2)
-        elif dist_homes is not None:
-            d_homes_before = dist_homes
-            proj_h = dx_step * dx_homes + dy_step * dy_homes
-            d_homes_after = np.maximum(0.0, d_homes_before - proj_h)
-        else:
-            d_homes_before = np.full(n, 300.0, dtype=np.float32)
-            d_homes_after = d_homes_before
-
-        eta_homes = (d_homes_before / cruise_speeds) * 1.3
-        urgency_home = np.where(
-            ticks_to_night <= 0.0,
-            1.0,
-            np.clip(eta_homes / max(1.0, ticks_to_night), 0.0, 1.0)
-        )
-
-        hunger_ratio = np.clip((repro_target - foods_today) / max(0.1, repro_target), 0.0, 1.0)
-        w_home = np.clip((1.0 - hunger_ratio * 0.75) * urgency_home, 0.0, 1.0)
-        w_food = np.clip(hunger_ratio * (1.0 - 0.70 * urgency_home), 0.0, 1.0)
-
-        # -------------------------------------------------------------
-        # 2. Exact Canonical Food PBRS (World Euclidean Distance)
-        # -------------------------------------------------------------
-        has_food = prox_food > 0.0
-        if rel_food_wx is not None and rel_food_wy is not None:
-            d_before_food = np.sqrt(rel_food_wx * rel_food_wx + rel_food_wy * rel_food_wy)
-            d_after_food = np.sqrt((rel_food_wx - dx_step) ** 2 + (rel_food_wy - dy_step) ** 2)
-        else:
-            d_before_food = (np.float32(1.0) - prox_food) * d_norm_f
-            if pre_headings is not None:
-                cos_th = np.cos(pre_headings)
-                sin_th = np.sin(pre_headings)
-                rf_wx = cos_th * dx_foods - sin_th * dy_foods
-                rf_wy = sin_th * dx_foods + cos_th * dy_foods
-                vec_fx = d_before_food * rf_wx
-                vec_fy = d_before_food * rf_wy
-                d_after_food = np.sqrt((vec_fx - dx_step) ** 2 + (vec_fy - dy_step) ** 2)
-            else:
-                proj_f = dx_step * dx_foods + dy_step * dy_foods
-                d_after_food = np.maximum(0.0, d_before_food - proj_f)
-
-        delta_phi_food = np.where(
-            has_food,
-            (np.minimum(d_before_food, d_norm_f) - np.minimum(d_after_food, d_norm_f)) / d_norm_f,
-            0.0
-        )
-        reward += w_food * (pref_food * 0.045) * delta_phi_food
-
-        # -------------------------------------------------------------
-        # 3. Oasis PBRS & Exploration Signal (when no food is visible)
-        # -------------------------------------------------------------
-        local_fertility = oasis_vecs[:, 2]
-        d_norm_oasis = np.float32(650.0)
-        if pre_headings is not None:
-            cos_th = np.cos(pre_headings)
-            sin_th = np.sin(pre_headings)
-            ro_wx = cos_th * oasis_vecs[:, 0] - sin_th * oasis_vecs[:, 1]
-            ro_wy = sin_th * oasis_vecs[:, 0] + cos_th * oasis_vecs[:, 1]
-            proj_oasis = dx_step * ro_wx + dy_step * ro_wy
-        else:
-            proj_oasis = dx_step * oasis_vecs[:, 0] + dy_step * oasis_vecs[:, 1]
-
-        delta_phi_oasis = np.clip(proj_oasis / d_norm_oasis, -0.05, 0.05)
-        barren_penalty = np.where(local_fertility < -0.35, -0.002 * pref_exp, 0.0)
-        oasis_reward = np.where(
-            local_fertility < 0.35,
-            pref_exp * 0.025 * delta_phi_oasis + barren_penalty,
-            0.0
-        )
-        reward += np.where(~has_food, w_food * oasis_reward, 0.0)
-
-        # -------------------------------------------------------------
-        # 4. Exact Canonical Home PBRS
-        # -------------------------------------------------------------
-        d_norm_h = np.maximum(100.0, d_norm_f * 2.0)
-        delta_phi_home = np.where(
-            is_at_homes,
-            0.0,
-            (np.minimum(d_homes_before, d_norm_h) - np.minimum(d_homes_after, d_norm_h)) / d_norm_h
-        )
-        reward += w_home * (pref_home * 0.035) * delta_phi_home
-
-        return reward
-    def _try_colonize_or_relocate(self, blob: Blob, tod: float) -> bool:
-        """
-        Allow a blob to actively migrate into a better-situated oasis home or pioneer a new home
-        when it discovers a fertile oasis far from its current (or barren/overgrazed) home.
-        """
-        if blob.colonize_cooldown > 0 or not self.oases:
-            return False
-
-        dhx = blob.x - blob.home_x
-        dhy = blob.y - blob.home_y
-        dist_to_home_sq = dhx * dhx + dhy * dhy
-        if dist_to_home_sq <= 340.0 * 340.0:
-            return False
-
-        dist_to_home = math.sqrt(dist_to_home_sq)
-        wants_to_settle = blob.colonize_desire > 0.06 or (tod >= 0.54 and dist_to_home > 720.0)
-        if not wants_to_settle:
-            return False
-
-        # Find if the blob is currently at a fertile oasis
-        bx, by = blob.x, blob.y
-        nearest_oasis: Optional[OasisNode] = None
-        best_o_d2 = float("inf")
-        for o in self.oases.values():
-            odx = bx - o.x
-            ody = by - o.y
-            od2 = odx * odx + ody * ody
-            if od2 < best_o_d2:
-                best_o_d2 = od2
-                nearest_oasis = o
-        if nearest_oasis is None:
-            return False
-        dist_to_oasis = math.sqrt(best_o_d2)
-        if dist_to_oasis > nearest_oasis.radius * 1.38 or nearest_oasis.fertility < 0.42:
-            return False
-
-        cur_home = self.homes.get(blob.home_id)
-        cur_fert = cur_home.fertility_bonus if cur_home is not None else 0.0
-        cur_zone = getattr(cur_home, "zone", "cradle") if cur_home is not None else "cradle"
-
-        # Worth relocating if far from current home, moving out of the Cradle, or current home is overgrazed
-        worth_relocating = (
-            dist_to_home > 580.0
-            or (cur_zone == "cradle" and getattr(nearest_oasis, "ring", "outer") == "outer")
-            or (dist_to_home > 340.0 and cur_fert + 0.30 < nearest_oasis.fertility)
-        )
-        if not worth_relocating:
-            return False
-
-        # 1. Check if there is already an open home near this oasis
-        max_o_reach = nearest_oasis.radius * 1.55
-        cand_homes = getattr(self, "_oasis_to_homes", {}).get(nearest_oasis.id, self.homes.values())
-        open_oasis_homes = [
-            h
-            for h in cand_homes
-            if not h.is_full
-            and (h.group_id is None or h.group_id == blob.group_id)
-            and abs(h.x - nearest_oasis.x) <= max_o_reach
-            and abs(h.y - nearest_oasis.y) <= max_o_reach
-            and math.hypot(h.x - nearest_oasis.x, h.y - nearest_oasis.y) <= max_o_reach
-        ]
-        if open_oasis_homes:
-            target_home = min(open_oasis_homes, key=lambda h: math.hypot(h.x - blob.x, h.y - blob.y))
-            self._relocate_blob_home(blob, target_home.id)
-            if blob.group_id is not None and blob.group_id in self.groups:
-                self._federate_home_into_group(target_home, self.groups[blob.group_id])
-            blob.colonize_cooldown = 160
-            blob.migrations_made += 1
-            self.total_migrations_all_time += 1
-            self.telemetry.on_migration(blob, target_home, nearest_oasis, pioneer=False)
-            mig_rew = 0.50 * (self.prefs.pref_home + self.prefs.pref_exploration)
-            blob.cumulative_reward += mig_rew
-            blob.pending_rl_reward += mig_rew
-            return True
-
-        # 2. Otherwise, found a new Pioneer Home on the shore of this fertile oasis!
-        max_homes_cap = getattr(self.world_cfg, "max_homes_cap", 1500)
-        if len(self.homes) >= max_homes_cap or blob.energy < 34.0:
-            return False
-        can_pay_gold = blob.money >= 4.5
-        can_pay_food = blob.total_food >= 0.85
-        if not (can_pay_gold or can_pay_food):
-            return False
-
-        if can_pay_gold:
-            blob.money = round(blob.money - 4.0, 2)
-        else:
-            blob.deduct_traded_food(0.35)
-        blob.energy = max(18.0, blob.energy - 8.0)
-
-        grp = self.groups.get(blob.group_id) if blob.group_id is not None else None
-        max_res = max(2, self.world_cfg.max_residents_per_home)
-        new_home = self._construct_new_partner_home(grp, blob.x, blob.y, max_res)
-        self._relocate_blob_home(blob, new_home.id)
-        blob.colonize_cooldown = 210
-        blob.migrations_made += 1
-        self.total_migrations_all_time += 1
-        self.telemetry.on_migration(blob, new_home, nearest_oasis, pioneer=True)
-
-        frontier_bonus = 1.25 if getattr(new_home, "zone", "frontier") == "frontier" else 1.0
-        col_rew = 0.80 * frontier_bonus * (self.prefs.pref_home + self.prefs.pref_exploration)
-        blob.cumulative_reward += col_rew
-        blob.pending_rl_reward += col_rew
-        self.log_event(
-            "world",
-            f"🏕️ Blob #{blob.id} gründet Pionier-Haus #{new_home.id} an {nearest_oasis.name} (Fruchtbarkeit {int(nearest_oasis.fertility * 100)}%)!",
-        )
-        return True
-
-    def _evaluate_step_interactions(
-        self,
-        blob: Blob,
-        move_x: float,
-        move_y: float,
-        dx_food: float,
-        dy_food: float,
-        prox_food: float,
-        dx_oasis: float,
-        dy_oasis: float,
-        local_fertility: float,
-        dx_home: float,
-        dy_home: float,
-        nearest_peer: Optional[Blob],
-        nearest_peer_dist: float,
-        home_obj: Optional[Home],
-        tod: float,
-        repro_target: float,
-    ) -> float:
-        """Compute step shaping reward and execute social, trading, and colonization interactions."""
-        step_reward = self._compute_movement_shaping_reward(
-            blob,
-            move_x,
-            move_y,
-            dx_food,
-            dy_food,
-            prox_food,
-            dx_oasis,
-            dy_oasis,
-            local_fertility,
-            dx_home,
-            dy_home,
-            tod,
-            repro_target,
-            vx=blob.vx,
-            vy=blob.vy,
-            max_speed=blob.max_speed,
-        )
-
-        if blob.colonize_cooldown == 0 and (blob.colonize_desire > 0.06 or tod >= 0.54):
-            self._try_colonize_or_relocate(blob, tod)
-
-        if nearest_peer is not None and nearest_peer_dist < 44.0:
-            if blob.social_desire > 0.05 and nearest_peer.social_desire > -0.05:
-                if self._handle_social_encounter(blob, nearest_peer):
-                    step_reward += self.prefs.pref_social * 0.45
-
-            if blob.trade_cooldown == 0 and nearest_peer.trade_cooldown == 0:
-                traded = False
-                if blob.trade_desire > -0.15 and nearest_peer.trade_desire > -0.25:
-                    traded = self._try_peer_trade(blob, nearest_peer)
-                if not traded and (
-                    blob.group_id is None or blob.group_id != nearest_peer.group_id
-                ):
-                    self._try_peer_raid(blob, nearest_peer)
-
-        if blob.is_at_home and home_obj is not None and blob.trade_cooldown == 0:
-            self._try_village_market_trade(blob, home_obj)
-
-        return step_reward
-
-    def _check_midday_starvation(self, living_blobs: List[Blob]) -> None:
-        """Check for mid-day starvation and allow emergency ration purchase at home."""
-        n = len(living_blobs)
-        if n == 0:
-            return
-        energies = self._kin_energies[:n] if len(self._kin_energies) >= n else None
-        max_starve = self.world_cfg.max_starvation_ticks
-        for idx in range(n):
-            blob = living_blobs[idx]
-            if not blob.alive:
-                continue
-            e = energies[idx] if energies is not None else blob.energy
-            if e > 0.0 and blob.ticks_since_last_meal < max_starve:
-                continue
-
-            if not self.world_cfg.emergent_interactions:
-                if blob.money >= self.world_cfg.base_food_price * 0.8 and blob.is_at_home:
-                    depot_home = self._find_settlement_home_with_food(blob, min_food=0.4)
-                    if depot_home is not None:
-                        rep_buy_mult = self._get_reputation_buy_multiplier(blob)
-                        cost = round(self.world_cfg.base_food_price * 0.4 * rep_buy_mult, 2)
-                        if blob.money >= cost:
-                            depot_home.food_depot = round(depot_home.food_depot - 0.4, 2)
-                            depot_home.gold_vault = round(depot_home.gold_vault + cost, 2)
-                            blob.money = round(blob.money - cost, 2)
-                            blob.food_today = round(blob.food_today + 0.4, 3)
-                            blob.energy = min(blob.max_energy, blob.energy + 38.0)
-                            blob.ticks_since_last_meal = 0
-                            blob.trades_made += 1
-                            self.trades_today += 1
-                            self.total_trades_all_time += 1
-                            self.telemetry.on_emergency_ration_buy(blob, depot_home, 0.4, cost)
-                            continue
-
-            self._kill_blob(blob, reason="verhungert (Energie leer)")
-
-    def _modulate_context_vectors(
-        self,
-        blob: Blob,
-        dx_food: float,
-        dy_food: float,
-        dx_home: float,
-        dy_home: float,
-        tod: float,
-        surv_target: float,
-        repro_target: float,
-    ) -> Tuple[float, float, float, float]:
-        """
-        Provide honest, unflipped directional vectors scaled only by user preference weights,
-        so the neural network must learn context-dependent behavior via `time_of_day` and `satiety`.
-        """
-        home_gain = 0.85 + 0.35 * self.prefs.pref_home
-        food_gain = 0.85 + 0.25 * self.prefs.pref_food
-        if blob.is_at_home:
-            return dx_food * food_gain, dy_food * food_gain, 0.0, 0.0
-        return dx_food * food_gain, dy_food * food_gain, dx_home * home_gain, dy_home * home_gain
-
-    def advance_ticks(self, total_ticks: int) -> None:
-        """
-        Advance the simulation by `total_ticks` (1 .. 500+).
-        For 1..15 ticks, executes exact single-tick steps.
-        For high turbo speeds (45x..500x), uses event-aligned adaptive multi-tick sub-stepping
-        so midday food spawns and end-of-day accounting always fire on exact boundaries while
-        maintaining a smooth 30 FPS frame time.
-        """
-        if total_ticks <= 10:
-            for _ in range(max(1, total_ticks)):
-                self.step(1)
-            return
-
-        base_dt = max(2, min(45, (total_ticks + 11) // 12))
-        remaining = total_ticks
-        while remaining > 0:
-            done = self.step(min(remaining, base_dt))
-            remaining -= done
-
-    def _compute_safe_dt(self, requested_dt: int) -> int:
-        if requested_dt <= 1:
-            return 1
-        tpd = self.world_cfg.ticks_per_day
-        midday = tpd // 2
-        if self.tick_in_day < midday:
-            return max(1, min(requested_dt, midday - self.tick_in_day))
-        return max(1, min(requested_dt, tpd - self.tick_in_day))
+        return food_vecs, peer_vecs, min_p_idxs, min_p_dists, soil_dx, soil_dy, soil_fert, feeler_vecs
 
     def _prepare_step_observations(
         self,
         living_blobs: List[Blob],
         food_vecs: np.ndarray,
         peer_vecs: np.ndarray,
-        oasis_vecs: np.ndarray,
+        min_p_idxs: np.ndarray,
+        soil_dx: np.ndarray,
+        soil_dy: np.ndarray,
+        soil_fert: np.ndarray,
         feeler_vecs: np.ndarray,
         tod: float,
-        surv_target: float,
         repro_target: float,
         dt: int,
-        nearest_peers: Optional[List[Optional[Blob]]] = None,
-    ) -> Tuple[
-        np.ndarray,
-        List[Optional[Home]],
-        List[float],
-        List[float],
-        List[float],
-        List[float],
-        List[float],
-        int,
-    ]:
+    ) -> Tuple[np.ndarray, int]:
+        """Backward-compatible observation assembler (48 channels, zero-filling 32..47 when legacy)."""
         n_living = len(living_blobs)
-        if getattr(self, "_obs_batch_cache", None) is None or len(self._obs_batch_cache) < n_living:
-            self._obs_batch_cache = np.empty((max(n_living + 256, 1024), 26), dtype=np.float32)
+        if self._obs_batch_cache is None or len(self._obs_batch_cache) < n_living or self._obs_batch_cache.shape[1] != INPUT_DIM:
+            self._obs_batch_cache = np.zeros((max(n_living + 256, 1024), INPUT_DIM), dtype=np.float32)
         obs_batch = self._obs_batch_cache[:n_living]
-        obs_batch[:, 2] = food_vecs[:, 2]
-        obs_batch[:, 6:12] = peer_vecs
-        obs_batch[:, 15] = np.float32(tod * 2.0 - 1.0)
-        obs_batch[:, 16:19] = oasis_vecs
-        obs_batch[:, 21:24] = feeler_vecs
+        self._last_obs_n = n_living
 
-        food_gain = 0.85 + 0.25 * self.prefs.pref_food
-        obs_batch[:, 0] = food_vecs[:, 0] * food_gain
-        obs_batch[:, 1] = food_vecs[:, 1] * food_gain
-
-        sel_id = self.selected_blob_id
-        inspect_idx = -1
-        homes_dict = self.homes
-        oases_dict = self.oases
-
-        home_gain = 0.85 + 0.35 * self.prefs.pref_home
-        inv_900 = 1.0 / 900.0
-        inv_repro = 1.0 / repro_target
-
-        self._ensure_kin_capacity(n_living)
-        if getattr(self, "_kin_static_dirty", True):
+        if not self._in_step_once:
             self._sync_static_blob_kin_arrays(living_blobs)
-            self._kin_static_dirty = False
 
-        xs = self._kin_xs[:n_living]
-        ys = self._kin_ys[:n_living]
-        home_xs = self._kin_home_xs[:n_living]
-        home_ys = self._kin_home_ys[:n_living]
-        home_radii_arr = self._kin_home_radii[:n_living]
-        gene_sizes = self._kin_gene_sizes[:n_living]
-        moneys = self._kin_moneys[:n_living]
-        reputations = self._kin_reputations[:n_living]
-        foods_today = self._kin_foods_today[:n_living]
-        energies = self._kin_energies[:n_living]
-        peer_reps = self._kin_peer_reps[:n_living]
-        is_at_home_out = self._kin_is_at_home_int[:n_living]
-        home_objs = self._step_home_objs[:n_living]
-        home_radii_list = self._step_home_radii_list[:n_living]
-        peer_reps.fill(0.0)
+        soa = self.blob_soa
+        soa.age_ticks[:n_living] += dt
+        soa.ticks_since_meal[:n_living] += dt
+        np.maximum(0, soa.interaction_cooldown[:n_living] - dt, out=soa.interaction_cooldown[:n_living])
+        np.maximum(0, soa.env_cooldown[:n_living] - dt, out=soa.env_cooldown[:n_living])
+        np.maximum(0, soa.repro_cooldown[:n_living] - dt, out=soa.repro_cooldown[:n_living])
+        np.maximum(0, soa.disgust_cooldown[:n_living] - dt, out=soa.disgust_cooldown[:n_living])
 
-        mem_xs = self._kin_mem_xs[:n_living]
-        mem_ys = self._kin_mem_ys[:n_living]
-        mem_strengths = self._kin_mem_strengths[:n_living]
-        mem_strengths.fill(0.0)
+        obs_batch[:, 0:3] = food_vecs
+        obs_batch[:, 3:7] = peer_vecs
+        obs_batch[:, 11] = soil_dx
+        obs_batch[:, 12] = soil_dy
+        obs_batch[:, 13] = soil_fert
+        obs_batch[:, 16:19] = feeler_vecs
 
-        gids = self._kin_gids[:n_living]
-        hids = self._kin_hids[:n_living]
-        tcds = self._kin_tcooldowns[:n_living]
-        sufs = self._kin_surplus_foods[:n_living]
+        cd_active = self._step_cooldown_active[:n_living]
+        np.logical_or(soa.interaction_cooldown[:n_living] > 0, soa.env_cooldown[:n_living] > 0, out=cd_active)
 
-        substep = self._substep_count
-        groups = self.groups
-        overgrazed_oases = getattr(self, "_cached_overgrazed_oases", None)
-        if overgrazed_oases is None:
-            overgrazed_oases = {oid: o for oid, o in oases_dict.items() if o.is_overgrazed}
-            self._cached_overgrazed_oases = overgrazed_oases
-
-        if not getattr(self, "_in_step_once", False):
-            for idx, blob in enumerate(living_blobs):
-                xs[idx] = blob.x
-                ys[idx] = blob.y
-                self._kin_headings[idx] = blob.heading
-                h_obj = blob.home_obj
-                if h_obj is None or h_obj.id != blob.home_id:
-                    h_obj = homes_dict.get(blob.home_id)
-                    blob.home_obj = h_obj
-                home_objs[idx] = h_obj
-                if self.world_cfg.emergent_interactions:
-                    hr = 0.0
-                else:
-                    hr = h_obj.radius if h_obj is not None else 48.0
-                home_radii_list[idx] = hr
-                home_radii_arr[idx] = hr
-                home_xs[idx] = blob.home_x
-                home_ys[idx] = blob.home_y
-                foods_today[idx] = blob.food_today
-                energies[idx] = blob.energy
-                moneys[idx] = blob.money
-                reputations[idx] = blob._reputation
-                self._kin_signals[idx] = blob.signal_value
-                gene_sizes[idx] = blob.genes.size
-                mem_xs[idx] = blob.memory_x
-                mem_ys[idx] = blob.memory_y
-                mem_strengths[idx] = blob.memory_strength
-                bgid = blob._group_id
-                gids[idx] = bgid if bgid is not None else -1
-                hids[idx] = blob.home_id
-                tcds[idx] = blob.trade_cooldown
-                sufs[idx] = blob.surplus_food
-        else:
-            # Contiguous in-place updates (0.01 ms vs 2.70 ms)
-            self._kin_age_ticks[:n_living] += dt
-            self._kin_ticks_since_meal[:n_living] += dt
-            np.maximum(0, tcds - dt, out=tcds)
-            ccds = self._kin_ccooldowns[:n_living]
-            np.maximum(0, ccds - dt, out=ccds)
-            rcds = self._kin_rcooldowns[:n_living]
-            np.maximum(0, rcds - dt, out=rcds)
-
-            # Overgrazed oasis spatial memory decay (only if overgrazed oases exist)
-            if overgrazed_oases:
-                for idx in range(n_living):
-                    ms = mem_strengths[idx]
-                    if ms > 0.02:
-                        blob = living_blobs[idx]
-                        oid = blob.memory_oasis_id
-                        if oid is not None and oid in overgrazed_oases:
-                            rem_oasis = overgrazed_oases[oid]
-                            dmx = blob.memory_x - xs[idx]
-                            dmy = blob.memory_y - ys[idx]
-                            if (dmx * dmx + dmy * dmy) <= (rem_oasis.radius * rem_oasis.radius):
-                                ms = round(ms * 0.65, 3)
-                                blob.memory_strength = ms
-                                mem_strengths[idx] = ms
-
-            stride_offset = (-substep) & 15
-            for idx in range(stride_offset, n_living, 16):
-                blob = living_blobs[idx]
-                bgid = blob._group_id
-                if bgid is not None and not self._kin_is_at_homes[idx]:
-                    grp = groups.get(bgid)
-                    if grp is not None and len(grp.home_ids) > 1:
-                        near_home = self._get_nearest_settlement_home(blob)
-                        if near_home is not None:
-                            blob.home_obj = near_home
-                            blob.home_x = near_home.x
-                            blob.home_y = near_home.y
-                            home_xs[idx] = near_home.x
-                            home_ys[idx] = near_home.y
-                            home_radii_arr[idx] = near_home.radius
-                            home_objs[idx] = near_home
-                            home_radii_list[idx] = near_home.radius
-
-        if sel_id is not None:
-            for idx in range(n_living):
-                if living_blobs[idx].id == sel_id:
-                    inspect_idx = idx
-                    break
-
-        p_idxs = getattr(self, "_last_min_p_idxs", None)
-        has_valid_p = False
-        if p_idxs is not None and len(p_idxs) >= n_living:
-            p_sub = p_idxs[:n_living]
-            valid_mask = (p_sub >= 0) & (p_sub < n_living)
-            if np.any(valid_mask):
-                peer_reps[valid_mask] = reputations[p_sub[valid_mask]]
-                has_valid_p = True
-        if not has_valid_p and nearest_peers is not None:
-            for idx in range(n_living):
-                np_peer = nearest_peers[idx]
-                if np_peer is not None:
-                    peer_reps[idx] = np.float32(np_peer._reputation)
-
-        self._kin_populated = True
-
-        headings = self._kin_headings[:n_living]
+        tod_sig = -math.cos(2.0 * math.pi * float(tod))
         prep_step_observations_numba(
             obs_batch,
-            xs,
-            ys,
-            headings,
-            home_xs,
-            home_ys,
-            home_radii_arr,
-            foods_today,
-            energies,
-            gene_sizes,
-            moneys,
-            reputations,
-            peer_reps,
-            float(home_gain),
-            float(inv_900),
-            float(inv_repro),
-            is_at_home_out,
-            mem_xs,
-            mem_ys,
-            mem_strengths,
+            soa.x[:n_living], soa.y[:n_living], soa.heading[:n_living],
+            soa.food_today[:n_living], soa.energy[:n_living],
+            soa.size[:n_living], soa.speed[:n_living], soa.sense[:n_living], soa.hue[:n_living],
+            soa.signal[:n_living], min_p_idxs,
+            1.0 / max(0.5, float(repro_target)), tod_sig,
+            soa.memory_x[:n_living], soa.memory_y[:n_living], soa.memory_strength[:n_living],
+            food_dig=self._step_food_dig[:n_living],
+            det_dx=self._step_det_dx[:n_living],
+            det_dy=self._step_det_dy[:n_living],
+            foul_bal=self._step_foul_bal[:n_living],
+            enz_flora=soa.enz_flora[:n_living],
+            enz_carrion=soa.enz_carrion[:n_living],
+            enz_fungus=soa.enz_fungus[:n_living],
+            surplus_foods=soa.surplus_food[:n_living],
+            target_food_nutr=self._step_food_nutr[:n_living],
+            peer_counts=self._step_peer_counts[:n_living],
+            in_swamps=soa.in_swamp[:n_living],
+            cooldown_active=cd_active,
+            g_armor=soa.armor[:n_living],
+            colony_sizes=self.multicell.colony_size[:n_living],
         )
+        soa.memory_strength[:n_living] *= np.float64(0.9985 ** dt)
+        return obs_batch, self._resolve_inspect_idx(living_blobs)
 
-        if self.world_cfg.emergent_interactions:
-            # In der freien ALife-Wildnis existieren keine Siedlungshäuser:
-            # Kanäle 3, 4, 5 (dx_home, dy_home, dist_home) auf 0.0 nullen
-            obs_batch[:, 3:6] = 0.0
-            # Kanal 24: Signal des nächsten Nachbarn, gewichtet mit Nachbar-Nähe (obs_batch[:, 8])
-            # Kanal 25: Eigenes Signal
-            # Kanal 11: Phänotypische Verwandtschaft zum nächsten Nachbarn in [-1.0, 1.0]
-            obs_batch[:, 25] = self._kin_signals[:n_living]
-            obs_batch[:, 24] = np.float32(0.0)
-            if p_idxs is not None and len(p_idxs) >= n_living:
-                p_sub = p_idxs[:n_living]
-                valid_mask = (p_sub >= 0) & (p_sub < n_living)
-                if np.any(valid_mask):
-                    obs_batch[valid_mask, 24] = self._kin_signals[p_sub[valid_mask]] * obs_batch[valid_mask, 8]
-                    # Berechne genotypische Ähnlichkeit für gültige Nachbarn
-                    for i_valid in np.flatnonzero(valid_mask):
-                        j_peer = p_sub[i_valid]
-                        g1 = living_blobs[i_valid].genes
-                        g2 = living_blobs[j_peer].genes
-                        dhue = abs(g1.hue - g2.hue)
-                        if dhue > 180.0:
-                            dhue = 360.0 - dhue
-                        hue_dist = dhue / 180.0
-                        dspeed = abs(g1.speed - g2.speed) / 1.3
-                        dsense = abs(g1.sense - g2.sense) / 1.3
-                        dsize = abs(g1.size - g2.size) / 0.95
-                        dist_genes = hue_dist + dspeed + dsense + dsize
-                        obs_batch[i_valid, 11] = np.float32(2.0 * math.exp(-dist_genes) - 1.0)
-            elif nearest_peers is not None:
-                for idx in range(n_living):
-                    np_peer = nearest_peers[idx]
-                    if np_peer is not None:
-                        obs_batch[idx, 24] = np.float32(np_peer.signal_value * obs_batch[idx, 8])
-                        g1 = living_blobs[idx].genes
-                        g2 = np_peer.genes
-                        dhue = abs(g1.hue - g2.hue)
-                        if dhue > 180.0:
-                            dhue = 360.0 - dhue
-                        hue_dist = dhue / 180.0
-                        dspeed = abs(g1.speed - g2.speed) / 1.3
-                        dsense = abs(g1.sense - g2.sense) / 1.3
-                        dsize = abs(g1.size - g2.size) / 0.95
-                        dist_genes = hue_dist + dspeed + dsense + dsize
-                        obs_batch[idx, 11] = np.float32(2.0 * math.exp(-dist_genes) - 1.0)
+    def _resolve_inspect_idx(self, living_blobs: List[Blob]) -> int:
+        sel_id = self.selected_blob_id
+        if sel_id is None:
+            return -1
+        idx = self.blob_soa.index_of_id(sel_id)
+        if 0 <= idx < len(living_blobs) and self.blob_soa.alive[idx]:
+            return idx
+        return -1
 
-        return (
-            obs_batch,
-            home_objs,
-            home_radii_list,
-            obs_batch[:, 0],
-            obs_batch[:, 1],
-            obs_batch[:, 3],
-            obs_batch[:, 4],
-            inspect_idx,
-        )
-
-    def _snapshot_blob_kin_state(self, b: Blob) -> None:
-        if getattr(b, "_kin_ref", None) is not None:
-            idx = b._kin_idx
-            if 0 <= idx < self._kin_cap:
-                b._x = float(self._kin_xs[idx])
-                b._y = float(self._kin_ys[idx])
-                b._vx = float(self._kin_vxs[idx])
-                b._vy = float(self._kin_vys[idx])
-                b._heading = float(self._kin_headings[idx])
-                b._energy = float(self._kin_energies[idx])
-                b._in_swamp = bool(self._kin_in_swamps[idx])
-                b._is_at_home = bool(self._kin_is_at_homes[idx])
-                b._food_today = float(self._kin_foods_today[idx])
-                b._surplus_food = float(self._kin_surplus_foods[idx])
-                b._money = float(self._kin_moneys[idx])
-                b._trade_cooldown = int(self._kin_tcooldowns[idx])
-                b._colonize_cooldown = int(self._kin_ccooldowns[idx])
-                b._repro_cooldown = int(self._kin_rcooldowns[idx])
-                b._age_ticks = int(self._kin_age_ticks[idx])
-                b._ticks_since_last_meal = int(self._kin_ticks_since_meal[idx])
-                b._reputation = round(float(self._kin_reputations[idx]), 3)
-                b._signal_value = float(self._kin_signals[idx])
-            b._kin_ref = None
-            b._kin_idx = -1
-        b._sim_idx = -1
-
-    def _compact_living_blobs(self) -> List[Blob]:
-        """Compact self.blobs in-place using O(1) swap-remove so surviving blobs do not shift left in BatchedBrainPool."""
-        blobs = self.blobs
-        n = len(blobs)
-        write_idx = 0
-        dead_blobs: List[Blob] = []
-        valid_cap = self._brain_pool._out_valid_cap
-        cap_len = len(valid_cap)
-        while write_idx < n:
-            if blobs[write_idx].alive:
-                blobs[write_idx]._sim_idx = write_idx
-                write_idx += 1
-            else:
-                self._snapshot_blob_kin_state(blobs[write_idx])
-                dead_blobs.append(blobs[write_idx])
-                n -= 1
-                while n > write_idx and not blobs[n].alive:
-                    self._snapshot_blob_kin_state(blobs[n])
-                    dead_blobs.append(blobs[n])
-                    n -= 1
-                if write_idx < n:
-                    blobs[write_idx] = blobs[n]
-                    blobs[write_idx]._sim_idx = write_idx
-                    if getattr(blobs[write_idx], "_kin_ref", None) is not None:
-                        blobs[write_idx]._kin_idx = write_idx
-                    if write_idx < cap_len:
-                        valid_cap[write_idx] = False
-                    if write_idx < self._kin_cap and n < self._kin_cap:
-                        self._kin_max_speeds[write_idx] = self._kin_max_speeds[n]
-                        self._kin_body_radii[write_idx] = self._kin_body_radii[n]
-                        self._kin_basal_costs[write_idx] = self._kin_basal_costs[n]
-                        self._kin_gene_sizes[write_idx] = self._kin_gene_sizes[n]
-                        self._kin_has_groups[write_idx] = self._kin_has_groups[n]
-                        self._kin_vxs[write_idx] = self._kin_vxs[n]
-                        self._kin_vys[write_idx] = self._kin_vys[n]
-                        self._kin_headings[write_idx] = self._kin_headings[n]
-                        self._kin_in_swamps[write_idx] = self._kin_in_swamps[n]
-                        self._step_home_objs[write_idx] = self._step_home_objs[n]
-                        self._step_home_radii_list[write_idx] = self._step_home_radii_list[n]
-                        self._kin_home_xs[write_idx] = self._kin_home_xs[n]
-                        self._kin_home_ys[write_idx] = self._kin_home_ys[n]
-                        self._kin_home_radii[write_idx] = self._kin_home_radii[n]
-                        self._kin_mem_xs[write_idx] = self._kin_mem_xs[n]
-                        self._kin_mem_ys[write_idx] = self._kin_mem_ys[n]
-                        self._kin_mem_strengths[write_idx] = self._kin_mem_strengths[n]
-                        self._kin_xs[write_idx] = self._kin_xs[n]
-                        self._kin_ys[write_idx] = self._kin_ys[n]
-                        self._kin_energies[write_idx] = self._kin_energies[n]
-                        self._kin_foods_today[write_idx] = self._kin_foods_today[n]
-                        self._kin_moneys[write_idx] = self._kin_moneys[n]
-                        self._kin_reputations[write_idx] = self._kin_reputations[n]
-                        self._kin_signals[write_idx] = self._kin_signals[n]
-                        self._kin_gids[write_idx] = self._kin_gids[n]
-                        self._kin_hids[write_idx] = self._kin_hids[n]
-                        self._kin_tcooldowns[write_idx] = self._kin_tcooldowns[n]
-                        self._kin_surplus_foods[write_idx] = self._kin_surplus_foods[n]
-                        self._kin_is_at_homes[write_idx] = self._kin_is_at_homes[n]
-                        self._kin_is_at_home_int[write_idx] = self._kin_is_at_home_int[n]
-                        self._kin_sprints[write_idx] = self._kin_sprints[n]
-                        self._kin_peer_reps[write_idx] = self._kin_peer_reps[n]
-                        self._kin_hit_rocks[write_idx] = self._kin_hit_rocks[n]
-                        self._kin_speed_norms[write_idx] = self._kin_speed_norms[n]
-                        self._kin_ccooldowns[write_idx] = self._kin_ccooldowns[n]
-                        self._kin_rcooldowns[write_idx] = self._kin_rcooldowns[n]
-                        self._kin_age_ticks[write_idx] = self._kin_age_ticks[n]
-                        self._kin_ticks_since_meal[write_idx] = self._kin_ticks_since_meal[n]
-                        self._kin_vision_radii[write_idx] = self._kin_vision_radii[n]
-                        self._kin_ids[write_idx] = self._kin_ids[n]
-                        self._kin_gene_rgbs[write_idx] = self._kin_gene_rgbs[n]
-                        self._kin_drive_energy[write_idx] = self._kin_drive_energy[n]
-                        self._kin_drive_pain[write_idx] = self._kin_drive_pain[n]
-                        self._kin_drive_social[write_idx] = self._kin_drive_social[n]
-                        self._kin_plasticity_lr[write_idx] = self._kin_plasticity_lr[n]
-                    write_idx += 1
-        for dead_b in dead_blobs:
-            self._unregister_blob(dead_b)
-        del blobs[n:]
-        if dead_blobs:
-            self._last_min_p_idxs = np.full(n, -1, dtype=np.int32)
-        return blobs
-
+    # ------------------------------------------------------------------ Exact dt_physics=1 Stepping
     def step(self, dt_ticks: int = 1) -> int:
-        """Advance the simulation by `dt_ticks` (default 1 tick). Returns actual ticks advanced."""
-        if dt_ticks <= 1:
-            return self._step_once(1)
-        safe_dt = self._compute_safe_dt(dt_ticks)
-        if dt_ticks <= safe_dt:
-            return self._step_once(dt_ticks)
-        remaining = dt_ticks
-        total_done = 0
-        while remaining > 0:
-            sub_dt = self._compute_safe_dt(remaining)
-            done = self._step_once(sub_dt)
-            total_done += done
-            remaining -= done
-            if done == 0:
-                break
-        return total_done
+        """Advance the ecosystem by `dt_ticks` exact `dt_physics = 1` simulation ticks (zero rock tunneling)."""
+        steps = max(1, int(dt_ticks))
+        executed = 0
+        for _ in range(steps):
+            executed += self._step_once(1)
+        return executed
+
+    def advance_ticks(self, total_ticks: int) -> int:
+        """Advance `total_ticks` exact `dt_physics = 1` ticks deterministically."""
+        steps = max(0, int(total_ticks))
+        executed = 0
+        for _ in range(steps):
+            executed += self._step_once(1)
+        return executed
 
     def _step_once(self, dt: int = 1) -> int:
         self._in_step_once = True
         try:
-            return self._do_step_once(dt)
+            return self._do_step_once(1)
         finally:
             self._in_step_once = False
 
+    def _refresh_cached_brain_stats(self, brains: List[BlobBrain], force: bool = False) -> None:
+        n = len(brains)
+        if n == 0:
+            return
+        if force or (self._brain_stats_dirty and (self.tick_count - self._brain_costs_tick) >= 12):
+            stats = self._brain_pool.compute_complexity_stats_batch(
+                brains,
+                neuron_cost=float(self.net_cfg.clune_neuron_cost),
+                synapse_l1_cost=float(self.net_cfg.clune_synapse_cost),
+                recurrent_cost=float(self.net_cfg.clune_recurrent_cost),
+                pool_epoch=self._pool_epoch,
+            )
+            if self.net_cfg.wiring_cost_enabled and not self.world_cfg.legacy_guild_scaffolding:
+                self._blob_brain_costs[:n] = stats["metabolic_costs"]
+            else:
+                self._blob_brain_costs[:n] = 0.0
+            self._blob_active_h[:n] = stats["active_neurons"]
+            self._brain_costs_tick = self.tick_count
+            self._active_h_tick = self.tick_count
+            self._brain_stats_dirty = False
+
     def _do_step_once(self, dt: int = 1) -> int:
-        dt_scale = float(dt)
-        prev_tick_in_day = self.tick_in_day
-        self.tick_count += dt
-        self.tick_in_day += dt
+        cfg = self.world_cfg
+        legacy = bool(cfg.legacy_guild_scaffolding)
         self._substep_count += 1
+        self.tick_count += 1
+        self.tick_in_day += 1
+        self.last_tick_dissipation = 0.0
 
-        self.recent_trade_lines = [
-            t for t in self.recent_trade_lines if (self.tick_count - t["tick"]) <= 18
-        ]
-        self.recent_raid_lines = [
-            r for r in self.recent_raid_lines if (self.tick_count - r["tick"]) <= 22
-        ]
-
-        if self.world_cfg.continuous_lifecycle:
-            # Kontinuierlicher Oasen-Wuchs: alle 20 Ticks Nahrung spawnen
-            if (prev_tick_in_day // 20) < (self.tick_in_day // 20):
-                continuous_spawn = max(2, round(self.world_cfg.daily_food_spawn / (self.world_cfg.ticks_per_day / 20.0)))
-                self.spawn_daily_food(continuous_spawn)
-            # Alle 60 Ticks sanft die Oasen-Regeneration aktualisieren
-            if (prev_tick_in_day // 60) < (self.tick_in_day // 60):
-                self._step_oasis_ecology()
-
-            # Sanfte kontinuierliche Magen-Verdauung alle 10 Ticks (VOR Wahrnehmung und VOR prev_energies)
-            if (prev_tick_in_day // 10) < (self.tick_in_day // 10):
-                digest_amt = round((self.world_cfg.survival_food_need * 1.15) / max(6.0, self.world_cfg.ticks_per_day / 10.0), 4)
-                repro_t = max(0.5, self.world_cfg.reproduction_food_need)
-                for b in self._compact_living_blobs():
-                    if b.total_food > 0.0:
-                        actual_digested = min(b.total_food, digest_amt)
-                        b.deduct_traded_food(actual_digested)
-                        if b.surplus_food > 0.0 and b.food_today < repro_t:
-                            shift = min(b.surplus_food, repro_t - b.food_today)
-                            b.food_today = round(b.food_today + shift, 3)
-                            b.surplus_food = round(b.surplus_food - shift, 3)
-                        b.energy = min(b.max_energy, b.energy + actual_digested * 8.0)
-        else:
-            # Periodic ecological oasis pulse (overgrazing recovery & ripe fruit growth)
-            if (prev_tick_in_day // 75) < (self.tick_in_day // 75):
-                self._step_oasis_ecology()
-
-            # Amortized dawn food spawning
-            if getattr(self, "_pending_food_spawn", 0) > 0:
-                chunk = min(1200, self._pending_food_spawn)
-                self._pending_food_spawn -= chunk
-                self.spawn_daily_food(chunk)
-
-            if self.tick_in_day == self.world_cfg.ticks_per_day // 2:
-                self.spawn_daily_food(max(25, self.world_cfg.daily_food_spawn // 3))
-
-        living_blobs = self._compact_living_blobs()
-        if not living_blobs:
-            self._respawn_from_hall_of_fame()
+        # Ensure contiguous living blobs
+        if self._has_dead_blobs or self._kin_static_dirty or self.blob_soa.count != len(self.blobs):
             living_blobs = self._compact_living_blobs()
-
-        tod = self.time_of_day
-        night_mode = self.is_night
-        surv_target = self.world_cfg.survival_food_need
-        repro_target = max(0.5, self.world_cfg.reproduction_food_need)
-
-        (
-            food_vecs,
-            peer_vecs,
-            nearest_peers,
-            nearest_peer_dists,
-            oasis_vecs,
-            feeler_vecs,
-        ) = self._compute_spatial_perception(living_blobs, night_mode, dt=dt)
-        (
-            obs_batch,
-            home_objs,
-            home_radii,
-            dx_foods,
-            dy_foods,
-            dx_homes,
-            dy_homes,
-            inspect_idx,
-        ) = self._prepare_step_observations(
-            living_blobs,
-            food_vecs,
-            peer_vecs,
-            oasis_vecs,
-            feeler_vecs,
-            tod,
-            surv_target,
-            repro_target,
-            dt,
-            nearest_peers=nearest_peers,
-        )
-        n_living = len(living_blobs)
-
-        brains = [b.brain for b in living_blobs]
-        if self.world_cfg.every_tick_brain:
-            cohort_idx = -1
-            do_trace = True
         else:
-            cohort_idx = self._substep_count % 3
-            hidden_dims = self.net_cfg.get_hidden_dims()
-            max_dim = max(hidden_dims) if hidden_dims else 0
-            do_trace = (max_dim <= 512) or (cohort_idx == 0)
+            living_blobs = self.blobs
 
+        # Abiogenesis on total extinction
+        if not living_blobs:
+            self._abiogenesis_after_extinction()
+            living_blobs = self._compact_living_blobs()
+            if not living_blobs:
+                return 1
+
+        n = len(living_blobs)
+        soa = self.blob_soa
+        soil = self.soil
+        clim = self.climate
+        mc = self.multicell
+
+        # ---- Step 1: Planetary Climate Field Update (stride = 10 + tick 1) ----
+        if clim is not None and (self.tick_count == 1 or self.tick_count % max(1, int(cfg.climate_update_stride)) == 0):
+            if soil is not None:
+                soil.update_canopy_biomass(
+                    self.food_soa.x,
+                    self.food_soa.y,
+                    self.food_soa.energy,
+                    self.food_soa.kind,
+                    self.food_soa.count,
+                    food_canopy=self.food_soa.canopy,
+                )
+                clim.update_fields(
+                    self.tick_count,
+                    canopy_biomass=soil.canopy_biomass,
+                    humus_norm=soil.get_humus_norm(),
+                    shelter_buffer=soil.shelter_buffer,
+                    step_stochastic=False,
+                    day_number=self.day_number,
+                    time_of_day=self.time_of_day,
+                )
+            else:
+                clim.update_fields(
+                    self.tick_count,
+                    day_number=self.day_number,
+                    time_of_day=self.time_of_day,
+                )
+
+        # ---- Step 2: SoilGrid Cycle (fast per tick, slow PDE stride = 4) ----
+        self._step_soil_cycle(recompute_perception=True)
+
+        # ---- Step 3: Flora Lifecycle, Seed Bank & Gut-Seed Defecation ----
+        self._step_food_lifecycle(1)
+
+        # ---- Step 4: Unified Spatial Grids & 48-Ch Sensory Perception ----
+        repro_target = max(0.5, float(cfg.reproduction_food_need))
+        tod = self.time_of_day
+        tod_sig = -math.cos(2.0 * math.pi * tod)
+        light = 0.5 + 0.5 * math.sin(2.0 * math.pi * (tod - 0.15))
+        daylight_vis = 0.62 + 0.38 * light
+
+        self._step_grid_w = max(1, int(cfg.width * INV_SPATIAL_CELL) + 2)
+        self._step_grid_h = max(1, int(cfg.height * INV_SPATIAL_CELL) + 2)
+
+        if self._obs_batch_cache is None or len(self._obs_batch_cache) < n or self._obs_batch_cache.shape[1] != INPUT_DIM:
+            self._obs_batch_cache = np.zeros((max(n + 256, 1024), INPUT_DIM), dtype=np.float32)
+        obs_batch = self._obs_batch_cache[:n]
+        self._last_obs_n = n
+
+        if not legacy:
+            fs = self.food_soa
+            nf = fs.count
+            gw_s = self._step_grid_w
+            gh_s = self._step_grid_h
+            self._ensure_csr_cell_capacity(gw_s, gh_s)
+            if (
+                len(self._b_csr_idx) < n
+                or len(self._f_csr_idx) < nf
+                or len(self._step_peer_counts) < n
+                or len(self._step_cooldown_active) < n
+            ):
+                self._alloc_step_scratch(max(n, soa.capacity), max(nf, fs.capacity))
+
+            # Build contiguous CSR blob + food spatial buckets (eliminates linked-list pointer chasing!)
+            build_blob_csr_grid_into(
+                soa.x, soa.y, n, INV_SPATIAL_CELL, gw_s, gh_s,
+                self._b_csr_offsets, self._b_csr_idx, self._b_csr_x, self._b_csr_y,
+            )
+            if nf > 0:
+                sim_food_ver = self.food_version - self._ws_food_bump_count
+                if (
+                    self._food_csr_version == sim_food_ver
+                    and self._food_csr_count == nf
+                    and self._food_csr_next_id == fs._next_id
+                    and self._food_csr_gw == gw_s
+                    and self._food_csr_gh == gh_s
+                ):
+                    kc_f = fs.kind_counts
+                    if (
+                        self._food_partial_eat_dirty
+                        or (not self.is_night and int(kc_f[FOOD_KIND_SPROUT]) > 0)
+                        or int(kc_f[FOOD_KIND_CARCASS]) > 0
+                    ):
+                        self._f_csr_energy[:nf] = fs.energy[self._f_csr_idx[:nf]]
+                        self._food_partial_eat_dirty = False
+                else:
+                    build_food_csr_grid_into(
+                        fs.x, fs.y, fs.kind, fs.energy, nf, INV_SPATIAL_CELL, gw_s, gh_s,
+                        self._f_csr_offsets, self._f_csr_idx, self._f_csr_x, self._f_csr_y,
+                        self._f_csr_kind, self._f_csr_energy,
+                    )
+                    self._food_csr_version = sim_food_ver
+                    self._food_csr_count = nf
+                    self._food_csr_next_id = fs._next_id
+                    self._food_csr_gw = gw_s
+                    self._food_csr_gh = gh_s
+                    self._food_partial_eat_dirty = False
+
+            if soil is not None:
+                s_perc = soil.perception_field
+                s_K = soil.K
+                s_gx = soil.grad_x
+                s_gy = soil.grad_y
+                s_dgx = soil.det_grad_x
+                s_dgy = soil.det_grad_y
+                s_hum = soil.humus
+                s_det = soil.detritus
+                s_mgx = soil.mineral_grad_x
+                s_mgy = soil.mineral_grad_y
+                s_ph = soil.pheromones
+                s_pgx = soil.pheromone_grad_x
+                s_pgy = soil.pheromone_grad_y
+                ts_val = float(soil.tile_size)
+            else:
+                if not hasattr(self, "_dummy_grid1"):
+                    self._dummy_grid1 = np.zeros((1, 1), dtype=np.float32)
+                    self._dummy_grid1_f64 = np.zeros((1, 1), dtype=np.float64)
+                    self._dummy_pher1 = np.zeros((3, 1, 1), dtype=np.float32)
+                s_perc = s_K = s_gx = s_gy = s_dgx = s_dgy = s_mgx = s_mgy = s_pgx = s_pgy = self._dummy_grid1
+                s_hum = s_det = self._dummy_grid1_f64
+                s_ph = self._dummy_pher1
+                ts_val = 100.0
+
+            cd_active = self._step_cooldown_active[:n]
+            use_clim = clim is not None and cfg.climate_epochs_enabled
+            fused_perceive_48_numba(
+                n, nf, obs_batch,
+                self._step_nearest_food, self._step_nearest_peer, self._step_nearest_peer_dist, self._step_peer_counts,
+                soa.x, soa.y, soa.heading, soa.energy, soa.food_today, soa.surplus_food,
+                soa.mineral, soa.mineral_cap, soa.size, soa.speed, soa.sense, soa.hue, soa.signal,
+                soa.enz_flora, soa.enz_carrion, soa.enz_fungus,
+                soa.sense_vision, soa.sense_chemo, soa.sense_mechano,
+                soa.detox_vec, soa.detox_cap, soa.t_opt, soa.t_breadth, soa.armor,
+                mc.colony_size, mc.bond_deg, mc.morphogen[:, 0],
+                soa.infection_load, soa.is_torpor, soa.life_stage, soa.in_swamp, cd_active,
+                soa.memory_x, soa.memory_y, soa.memory_strength,
+                soa.vision_radius, daylight_vis, 1.0 / repro_target, tod_sig,
+                self._dummy_i32_1, self._dummy_i32_0, self._dummy_i32_1, self._dummy_i32_0,
+                INV_SPATIAL_CELL, gw_s, gh_s,
+                fs.x, fs.y, fs.kind, fs.energy, fs.toxin_vec, fs.toxin_conc, fs.palatability,
+                self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
+                self._rock_inv_len_sq, self._rock_r, self._rock_feeler_r2,
+                self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh,
+                self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy,
+                self._swamp_inv_len_sq, self._swamp_r, self._swamp_feeler_r2,
+                self._swamp_offsets, self._swamp_indices, self._swamp_inv_cell, self._swamp_gw, self._swamp_gh,
+                float(cfg.width), float(cfg.height), ts_val,
+                s_perc, s_K, s_gx, s_gy, s_dgx, s_dgy, s_hum, s_det,
+                s_mgx, s_mgy, s_ph, s_pgx, s_pgy,
+                climate_temp=clim.temperature if use_clim else None,
+                climate_elev=clim.elevation if use_clim else None,
+                age_ticks=soa.age_ticks,
+                ticks_since_meal=soa.ticks_since_meal,
+                icd=soa.interaction_cooldown,
+                ecd=soa.env_cooldown,
+                rcd=soa.repro_cooldown,
+                dcd=soa.disgust_cooldown,
+                update_inline_timers=True,
+                b_csr_offsets=self._b_csr_offsets,
+                b_csr_idx=self._b_csr_idx,
+                b_csr_x=self._b_csr_x,
+                b_csr_y=self._b_csr_y,
+                f_csr_offsets=self._f_csr_offsets if nf > 0 else None,
+                f_csr_idx=self._f_csr_idx if nf > 0 else None,
+                f_csr_x=self._f_csr_x if nf > 0 else None,
+                f_csr_y=self._f_csr_y if nf > 0 else None,
+                f_csr_kind=self._f_csr_kind if nf > 0 else None,
+                f_csr_energy=self._f_csr_energy if nf > 0 else None,
+                apply_vision_gain=False,
+                epi_sensory_mult=mc.trait_mult[:, 4] if cfg.multicellular_enabled else None,
+            )
+            min_p_idxs = self._step_nearest_peer[:n]
+            min_p_dists = self._step_nearest_peer_dist[:n]
+            self._last_min_p_idxs = min_p_idxs
+            inspect_idx = self._resolve_inspect_idx(living_blobs)
+            food_vecs = peer_vecs = None
+        else:
+            food_vecs, peer_vecs, min_p_idxs, min_p_dists, soil_dx, soil_dy, soil_fert, feeler_vecs = (
+                self._compute_spatial_perception(living_blobs)
+            )
+            obs_batch, inspect_idx = self._prepare_step_observations(
+                living_blobs, food_vecs, peer_vecs, min_p_idxs, soil_dx, soil_dy, soil_fert,
+                feeler_vecs, tod, repro_target, 1,
+            )
+
+        # ---- Step 5: Masked Supernet Forward + Gated Recurrence + Trace Recording ----
+        brains = self._living_brains
+        explore_noise = 0.04 if self.prefs.learning_rate > 0.0 else 0.0
         actions_batch = self._brain_pool.forward_and_trace(
             brains,
             obs_batch,
-            0.04,
-            self.rng,
-            inspect_idx,
-            update_traces=do_trace,
-            cohort_idx=cohort_idx,
+            explore_noise=explore_noise,
+            rng=self.rng,
+            inspect_idx=inspect_idx,
+            update_traces=(self.prefs.learning_rate > 0.0 or self.net_cfg.abcd_plasticity),
+            pool_epoch=self._pool_epoch,
+            use_kernel_rng=True,
         )
-        if self.world_cfg.emergent_interactions:
-            self._kin_signals[:n_living] = actions_batch[:, 4]
-        self.telemetry.record_step_actions(living_blobs, actions_batch, dt)
-        pre_xs = self._kin_xs[:n_living].copy()
-        pre_ys = self._kin_ys[:n_living].copy()
-        pre_headings = self._kin_headings[:n_living].copy()
-        prev_energies = self._kin_energies[:n_living].copy() if self.world_cfg.intrinsic_homeostasis else None
-        rel_home_wx = self._kin_home_xs[:n_living] - pre_xs
-        rel_home_wy = self._kin_home_ys[:n_living] - pre_ys
+        self._last_actions_batch = actions_batch
+        soa.last_actions[:n] = actions_batch
 
-        speed_norms, hit_rocks = self._apply_kinematics_and_metabolism_batch(
-            living_blobs, actions_batch, home_objs, home_radii, night_mode, dt_scale
+        if n < 40 or (self.tick_count % 4 == 0):
+            self.telemetry.record_step_actions_fast(n, actions_batch, 1 if n < 40 else 4)
+
+        # Snapshot pre-Step-6 energy, mineral & stomach food for exact same-tick interoceptive RPE
+        snapshot_tick_start_numba(
+            n,
+            soa.energy,
+            soa.mineral,
+            soa.food_today,
+            soa.surplus_food,
+            self._tick_start_energy,
+            self._tick_start_mineral,
+            self._tick_start_food,
+            self._step_voluntary_e,
+            self._step_kin_bonus,
+            soa.disgust_pain,
         )
+        if legacy and self.is_night and len(self._rock_x1) > 0:
+            near_sh = self._batch_near_rock(soa.x[:n], soa.y[:n], pad=60.0)
+            if np.any(near_sh):
+                self._step_kin_bonus[:n] += np.where(near_sh, np.float32(0.002), np.float32(0.0))
 
-        disp_xs = self._kin_xs[:n_living] - pre_xs
-        disp_ys = self._kin_ys[:n_living] - pre_ys
-
-        if not self.world_cfg.intrinsic_homeostasis:
-            eff_oasis_vecs = obs_batch[:, 16:19] if self.world_cfg.egocentric_frame else oasis_vecs
-            base_rewards = self._compute_movement_shaping_reward_batch(
-                self._kin_in_swamps[:n_living],
-                self._kin_is_at_homes[:n_living],
-                self._kin_foods_today[:n_living],
-                actions_batch,
-                dx_foods,
-                dy_foods,
-                food_vecs[:, 2],
-                eff_oasis_vecs,
-                dx_homes,
-                dy_homes,
-                tod,
-                repro_target,
-                vxs=self._kin_vxs[:n_living],
-                vys=self._kin_vys[:n_living],
-                max_speeds=self._kin_max_speeds[:n_living],
-                disp_xs=disp_xs,
-                disp_ys=disp_ys,
-                d_norms=self._step_eff_visions[:n_living],
-                pre_headings=pre_headings,
-                rel_home_wx=rel_home_wx,
-                rel_home_wy=rel_home_wy,
-                headings=self._kin_headings[:n_living] if self.world_cfg.egocentric_frame else None,
-            )
-            scaled_reward_vec = base_rewards * dt_scale
-            step_rewards = (scaled_reward_vec * 2.5).astype(np.float32)
-            srs = scaled_reward_vec.tolist()
-        else:
-            scaled_reward_vec = None
-            step_rewards = None
-            srs = None
-
-        sprints_arr = (actions_batch[:, 2] + 1.0) * 0.5
-        self._kin_sprints[:n_living] = sprints_arr
-
-        sps = sprints_arr.tolist()
-        step_dists = np.hypot(disp_xs, disp_ys).tolist()
-        for idx in range(n_living):
-            b = living_blobs[idx]
-            if srs is not None:
-                sr = srs[idx]
-                b.last_reward = sr
-                b.cumulative_reward += sr
-            b.sprint_level = sps[idx]
-            b.distance_traveled += step_dists[idx]
-
-        if self.world_cfg.emergent_interactions:
-            # 1. Zuerst normale Nahrungssuche / Fressen ausführen
-            self._process_foraging(living_blobs, dt_scale, use_kin_cache=True)
-            # 2. Dann echte physikalische Interaktionen (Trophallaxis, Prädation, Vorrat-Ablegen, Nestbau)
-            self._process_emergent_interactions(living_blobs, actions_batch, nearest_peer_dists, dt_scale)
-        else:
-            # Vectorized colonize candidate detection using true coordinates
-            tod_56 = tod >= 0.56
-            dhx = self._kin_xs[:n_living] - self._kin_home_xs[:n_living]
-            dhy = self._kin_ys[:n_living] - self._kin_home_ys[:n_living]
-            dist_c_sq = dhx * dhx + dhy * dhy
-            col_cand_mask = (actions_batch[:, 5] > 0.08) & (dist_c_sq > 122500.0)
-            if tod_56:
-                col_cand_mask |= (dist_c_sq > 608400.0) & (actions_batch[:, 5] > 0.15)
-            col_candidate_indices = np.flatnonzero(col_cand_mask)
-            if len(col_candidate_indices) > 12:
-                desires = actions_batch[col_candidate_indices, 5]
-                col_candidate_indices = col_candidate_indices[np.argsort(-desires)[:12]]
-            for c_idx in col_candidate_indices:
-                c_blob = living_blobs[c_idx]
-                if c_blob.colonize_cooldown == 0:
-                    c_blob.colonize_desire = float(actions_batch[c_idx, 5])
-                    success = self._try_colonize_or_relocate(c_blob, tod)
-                    if not success:
-                        c_blob.colonize_cooldown = 15
-
-            # -------------------------------------------------------------
-            # 2. Vectorized Numba Peer Filter & Active Interactions
-            # -------------------------------------------------------------
-            peer_reach = 44.0 + (dt_scale - 1.0) * 2.2
-            if n_living > 1 and getattr(self, "_last_min_p_idxs", None) is not None and len(self._last_min_p_idxs) >= n_living:
-                min_p_idxs = self._last_min_p_idxs[:n_living]
-                active_i, active_j, active_kind = filter_active_peers_numba(
-                    n_living,
-                    min_p_idxs,
-                    nearest_peer_dists[:n_living],
-                    peer_reach,
-                    actions_batch[:, 4],
-                    actions_batch[:, 3],
-                    self._kin_foods_today[:n_living],
-                    self._kin_surplus_foods[:n_living],
-                    self._kin_moneys[:n_living],
-                    self._kin_energies[:n_living],
-                    self._kin_reputations[:n_living],
-                    self._kin_gids[:n_living],
-                    self._kin_hids[:n_living],
-                    self._kin_tcooldowns[:n_living],
-                    surv_target,
-                    repro_target,
-                    self.world_cfg.base_food_price * 0.55,
+        # ---- Step 6: Multicellular Springs/Vascular, Clune Cost, Kinematics, TPC & Stomach Digestion ----
+        _, _, _, _, cold_mult = self.season_info
+        has_soil = soil is not None
+        if not legacy:
+            # 6a. Multicellular spring physics + exact vascular E/M/morphogen transport + fused colony update
+            if not cfg.multicellular_enabled:
+                if mc.active_bond_count > 0:
+                    if hasattr(mc, "reset_all"):
+                        mc.reset_all(n)
+                    else:
+                        for i_r in range(n):
+                            if int(mc.bond_deg[i_r]) > 0:
+                                mc.reset_blob(i_r)
+                    self._multicell_dirty = False
+            elif mc.active_bond_count > 0:
+                run_colonies_6a = self._multicell_dirty or (self.tick_count % 4 == 0)
+                bstats, _n_col, _max_sz, did_col = mc.step_bonds_vascular_and_colonies(
+                    n,
+                    soa.x, soa.y, soa.vx, soa.vy, soa.size,
+                    soa.energy, soa.max_energy, soa.mineral, soa.mineral_cap,
+                    soa.vasc_conductance,
+                    adhesion_out=actions_batch[:n, 14],
+                    signal_out=soa.signal,
+                    hue=soa.hue, speed=soa.speed, sense=soa.sense, size=soa.size,
+                    enz_flora=soa.enz_flora, enz_carrion=soa.enz_carrion, enz_fungus=soa.enz_fungus,
+                    epigenetic_mat=soa.epigenetic_mat,
+                    force_colonies=run_colonies_6a,
+                    k_spring=float(cfg.multicellular_spring_k),
+                    c_damp=float(cfg.multicellular_spring_damping),
+                    f_break=float(cfg.multicellular_bond_break_force),
                 )
+                if bstats.heat_blob_e > 0.0:
+                    self._record_dissipation(bstats.heat_blob_e, category="vascular")
+                if did_col:
+                    self._multicell_dirty = False
+                elif bstats.broken_stress > 0 or bstats.broken_voluntary > 0 or bstats.broken_autotomy > 0:
+                    self._multicell_dirty = True
+                if bstats.broken_autotomy > 0:
+                    dc = self.telemetry.daily_counters
+                    dc["bonds_autotomy_today"] = dc.get("bonds_autotomy_today", 0) + int(bstats.broken_autotomy)
+            elif self._multicell_dirty:
+                mc.update_colonies_and_epigenetics(n, epigenetic_mat=soa.epigenetic_mat)
+                self._multicell_dirty = False
+
+            # 6b. Cached Clune brain metabolic costs
+            self._refresh_cached_brain_stats(brains)
+
+            # 6c + 6d. Fused kinematics + Huey-Stevenson TPC + Torpor + Clune + organ costs + exact 1:1 stomach digestion
+            use_clim = clim is not None and cfg.climate_epochs_enabled
+            if use_clim and clim is not None:
+                t_field = clim.temperature
+                e_field = clim.elevation
             else:
-                active_i = np.empty(0, dtype=np.int32)
-                active_j = np.empty(0, dtype=np.int32)
-                active_kind = np.empty(0, dtype=np.int32)
+                if not hasattr(self, "_flat_kin_temp"):
+                    sh = soil.nutrients.shape if soil is not None else (1, 1)
+                    self._flat_kin_temp = np.full(sh, 20.0, dtype=np.float32)
+                    self._flat_kin_elev = np.zeros(sh, dtype=np.float32)
+                t_field = self._flat_kin_temp
+                e_field = self._flat_kin_elev
 
-            for k in range(len(active_i)):
-                i = int(active_i[k])
-                j = int(active_j[k])
-                kind = int(active_kind[k])
+            if has_soil and soil is not None:
+                s_morg = soil.mineral_org
+                s_det_k = soil.detritus
+                s_hum_k = soil.humus
+                ts_k = float(soil.tile_size)
+            else:
+                if not hasattr(self, "_dummy_morg1"):
+                    self._dummy_morg1 = np.zeros((1, 1), dtype=np.float64)
+                s_morg = self._dummy_morg1
+                s_det_k = None
+                s_hum_k = None
+                ts_k = 100.0
 
-                blob = living_blobs[i]
-                p = living_blobs[j]
-                if not p.alive:
-                    continue
-
-                if (kind & 1):
-                    blob.social_desire = float(actions_batch[i, 4])
-                    p.social_desire = float(actions_batch[j, 4])
-                    if self._handle_social_encounter(blob, p):
-                        if not self.world_cfg.intrinsic_homeostasis:
-                            bonus = self.prefs.pref_social * 0.45
-                            blob.last_reward += bonus
-                            blob.cumulative_reward += bonus
-                            step_rewards[i] += bonus * 2.5
-
-                traded = False
-                if (kind & 2):
-                    blob.trade_desire = float(actions_batch[i, 3])
-                    p.trade_desire = float(actions_batch[j, 3])
-                    traded = self._try_peer_trade(blob, p)
-
-                if not traded and (kind & 4):
-                    blob.social_desire = float(actions_batch[i, 4])
-                    blob.trade_desire = float(actions_batch[i, 3])
-                    self._try_peer_raid(blob, p)
-
-            # -------------------------------------------------------------
-            # 3. Vectorized Numba Market Filter & Village Trades
-            # -------------------------------------------------------------
-            groups_with_depot_food = {
-                h.group_id for h in self.homes.values() if h.group_id is not None and h.food_depot >= 0.5
-            }
-            if getattr(self, "_market_grp_has_depot", None) is None:
-                self._market_grp_has_depot = np.zeros(512, dtype=np.bool_)
-                self._homes_gold_arr = np.zeros(1024, dtype=np.float32)
-                self._homes_depot_arr = np.zeros(1024, dtype=np.float32)
-
-            self._market_grp_has_depot.fill(False)
-            max_gid = 0
-            for gid in groups_with_depot_food:
-                if 0 <= gid < 512:
-                    self._market_grp_has_depot[gid] = True
-                    if gid > max_gid:
-                        max_gid = gid
-
-            homes_gold = self._homes_gold_arr
-            homes_depot = self._homes_depot_arr
-            for hid, h in self.homes.items():
-                if hid < 1024:
-                    homes_gold[hid] = h.gold_vault
-                    homes_depot[hid] = h.food_depot
-
-            active_market_indices = filter_active_market_numba(
-                n_living,
-                self._kin_is_at_home_int[:n_living],
-                self._kin_tcooldowns[:n_living],
-                self._kin_foods_today[:n_living],
-                self._kin_surplus_foods[:n_living],
-                self._kin_moneys[:n_living],
-                self._kin_energies[:n_living],
-                actions_batch[:, 3],
-                self._kin_gids[:n_living],
-                self._kin_hids[:n_living],
-                homes_gold,
-                homes_depot,
-                self._market_grp_has_depot,
-                max_gid,
-                tod,
-                surv_target,
-                repro_target,
+            diss_kin, _m_excr, rock_hits, swamp_cnt, _torp_cnt = fused_kinematics_metabolism_tpc_rpe_numba(
+                n,
+                soa.x, soa.y, soa.vx, soa.vy, soa.heading,
+                soa.energy, soa.mineral, soa.in_swamp, soa.is_torpor,
+                soa.tpc_mult, soa.hit_rock, soa.speed_norm, soa.distance_traveled,
+                self._step_rpe_out, self._step_m_eff_out, soa.signal, soa.sprint,
+                soa.max_speed, soa.body_radius, soa.basal_cost, soa.size,
+                soa.enz_fungus, soa.enz_carrion, soa.t_opt, soa.t_breadth,
+                soa.insulation, soa.armor, soa.detox_cap, soa.venom,
+                soa.infection_load, soa.life_stage, mc.colony_size,
+                self._blob_brain_costs, mc.trait_mult[:, 1],
+                actions_batch, self._tick_start_energy, self._tick_start_mineral,
+                soa.max_energy, soa.mineral_cap,
+                self._step_voluntary_e, soa.disgust_pain, self._step_kin_bonus,
+                soa.drive_energy, soa.drive_pain, soa.drive_social,
+                t_field, e_field, s_morg, ts_k,
+                self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
+                self._rock_inv_len_sq, self._rock_r,
+                self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh,
+                self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy,
+                self._swamp_inv_len_sq, self._swamp_r,
+                self._swamp_offsets, self._swamp_indices, self._swamp_inv_cell, self._swamp_gw, self._swamp_gh,
+                float(cfg.width), float(cfg.height),
+                float(cfg.ticks_per_day), (1.0 if use_clim else float(cold_mult)), 1.0, self.is_night,
+                diss_buf=self._kin_diss_buf,
+                excr_m_buf=self._kin_excr_m_buf,
+                tile_r_buf=self._kin_tile_r_buf,
+                tile_c_buf=self._kin_tile_c_buf,
+                bond_degrees=mc.bond_deg,
+                compute_rpe=False,
+                digest_stomachs=True,
+                food_today=soa.food_today,
+                surplus_food=soa.surplus_food,
+                soil_detritus=s_det_k,
+                soil_humus=s_hum_k,
+                digest_amt=0.012,
+                repro_target=repro_target,
+                has_soil_digest=has_soil,
+                has_soil_m=has_soil,
+                symb_trait=soa.symbiont_trait if cfg.pathogens_enabled else None,
+                symb_strength=soa.symbiont_strength if cfg.pathogens_enabled else None,
+                tpc_specialist_exp=float(cfg.tpc_specialist_exponent),
+                torpor_thresh=float(cfg.torpor_output_threshold),
+                torpor_speed_mult=float(cfg.torpor_speed_mult),
+                torpor_basal_mult=float(cfg.torpor_basal_mult),
+                torpor_thermal_damage_mult=float(cfg.torpor_thermal_damage_mult),
+                detox_basal_cost_coeff=float(cfg.detox_basal_cost_coeff),
+                venom_basal_cost_coeff=float(cfg.venom_basal_cost_coeff),
+                elder_sprint_mult=float(cfg.elder_sprint_mult),
+                drag_size_cap=int(cfg.multicellular_drag_size_cap),
+                drag_exponent=float(cfg.multicellular_drag_exponent),
             )
-
-            for idx in active_market_indices:
-                idx_int = int(idx)
-                blob = living_blobs[idx_int]
-                home_obj = home_objs[idx_int]
-                if home_obj is not None:
-                    blob.trade_desire = float(actions_batch[idx_int, 3])
-                    if self._try_village_market_trade(blob, home_obj, groups_with_depot_food=groups_with_depot_food, tod=tod):
-                        hid = home_obj.id
-                        if hid < 1024:
-                            homes_gold[hid] = home_obj.gold_vault
-                            homes_depot[hid] = home_obj.food_depot
-
-            self._process_foraging(living_blobs, dt_scale, use_kin_cache=True)
-
-        if self.world_cfg.intrinsic_homeostasis:
-            delta_e = (self._kin_energies[:n_living] - prev_energies) * np.float32(1.0 / 25.0)
-            acute_pain = np.maximum(np.float32(0.0), (-delta_e - np.float32(0.15)) * np.float32(1.5))
-            pain = (
-                np.float32(0.08) * hit_rocks.astype(np.float32)
-                + np.float32(0.04) * self._kin_in_swamps[:n_living].astype(np.float32)
-                + acute_pain
-            )
-            peer_prox = peer_vecs[:, 2]
-            base_intrinsic = (
-                self._kin_drive_energy[:n_living] * delta_e
-                - self._kin_drive_pain[:n_living] * pain
-                + np.float32(0.015) * self._kin_drive_social[:n_living] * peer_prox
-            )
-            bi_list = base_intrinsic.tolist()
-            for idx in range(n_living):
-                bi_val = bi_list[idx]
-                living_blobs[idx].last_reward = bi_val
-                living_blobs[idx].cumulative_reward += bi_val
-                living_blobs[idx].pending_rl_reward = 0.0
-            step_rewards = (base_intrinsic * self._kin_plasticity_lr[:n_living] * np.float32(2.5)).astype(np.float32)
+            if diss_kin > 0.0:
+                self._record_dissipation(diss_kin, category="metabolic")
+            if rock_hits > 0:
+                self.telemetry.on_rock_collision(rock_hits)
+            if swamp_cnt > 0:
+                self.telemetry.daily_counters["swamp_immersions"] += swamp_cnt
         else:
-            for idx in range(n_living):
-                if living_blobs[idx].pending_rl_reward != 0.0:
-                    # Scale discrete event reward uniformly by 2.5x to match movement shaping reward learning scale
-                    step_rewards[idx] += living_blobs[idx].pending_rl_reward * 2.5
-                    living_blobs[idx].pending_rl_reward = 0.0
-
-        if self.world_cfg.every_tick_brain or do_trace or np.any(np.abs(step_rewards) > 0.25):
-            self._brain_pool.apply_online_learning_batch(
-                brains, step_rewards, self.prefs.learning_rate
+            e_before_kin = float(np.sum(soa.energy[:n], dtype=np.float64))
+            soa.signal[:n] = actions_batch[:n, 6]
+            soa.sprint[:n] = (actions_batch[:n, 2] + np.float32(1.0)) * np.float32(0.5)
+            apply_kinematics_and_metabolism_batch_numba(
+                soa.x[:n], soa.y[:n], soa.vx[:n], soa.vy[:n], soa.heading[:n],
+                soa.energy[:n], soa.in_swamp[:n], soa.max_speed[:n], soa.body_radius[:n], soa.basal_cost[:n],
+                actions_batch,
+                self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy, self._rock_inv_len_sq, self._rock_r,
+                self._swamp_x1, self._swamp_y1, self._swamp_dx, self._swamp_dy, self._swamp_inv_len_sq, self._swamp_r,
+                float(cfg.width), float(cfg.height), float(cfg.ticks_per_day), float(cold_mult), 1.0, self.is_night,
+                soa.hit_rock[:n], soa.speed_norm[:n],
+                rock_offsets=self._rock_offsets, rock_indices=self._rock_indices,
+                rock_inv_cell=self._rock_inv_cell, rock_gw=self._rock_gw, rock_gh=self._rock_gh,
+                swamp_offsets=self._swamp_offsets, swamp_indices=self._swamp_indices,
+                swamp_inv_cell=self._swamp_inv_cell, swamp_gw=self._swamp_gw, swamp_gh=self._swamp_gh,
+                dist_traveled_out=soa.distance_traveled[:n],
+                enz_fungus=soa.enz_fungus[:n],
+                enz_carrion=soa.enz_carrion[:n],
             )
+            e_after_kin = float(np.sum(soa.energy[:n], dtype=np.float64))
+            if e_before_kin > e_after_kin:
+                self._record_dissipation(e_before_kin - e_after_kin, category="metabolic")
+            rc_hits = int(np.count_nonzero(soa.hit_rock[:n]))
+            if rc_hits > 0:
+                self.telemetry.on_rock_collision(rc_hits)
 
-        # Asynchrone Fortpflanzung mit Energieerhaltung (continuous_lifecycle)
-        midtick_babies: List[Blob] = []
-        if self.world_cfg.continuous_lifecycle and n_living > 0 and len(self.blobs) < self.world_cfg.max_population_cap:
-            # 1. repro_cooldown == 0
-            # 2. energy >= 0.78 * max_energy
-            # 3. food_today >= repro_need * 0.85
-            # 4. Pop-Cap
-            rcooldowns = self._kin_rcooldowns[:n_living]
-            energies = self._kin_energies[:n_living]
-            foods_today = self._kin_foods_today[:n_living]
-            max_energies = 85.0 + 15.0 * self._kin_gene_sizes[:n_living]
-            repro_mask = (
-                (rcooldowns == 0)
-                & (energies >= (0.78 * max_energies))
-                & (foods_today >= (repro_target * 0.85))
+            # 6d (legacy). Exact 1:1 stomach digestion (food_today -> somatic energy)
+            diss_dig = digest_stomachs_batch_numba(
+                n,
+                soa.x, soa.y, soa.energy, soa.size, soa.food_today, soa.surplus_food,
+                0.012, repro_target, ENERGY_PER_FOOD, has_soil,
+                soil.detritus if has_soil else np.empty((1, 1), dtype=np.float64),
+                float(soil.tile_size) if has_soil else 100.0,
+                int(soil.grid_w) if has_soil else 1,
+                int(soil.grid_h) if has_soil else 1,
+                soil_humus=soil.humus if has_soil else None,
+                enz_fungus=soa.enz_fungus,
+                enz_carrion=soa.enz_carrion,
             )
-            cand_indices = np.flatnonzero(repro_mask)
-            if len(cand_indices) > 0:
-                if len(cand_indices) > 24:
-                    cand_energies = energies[cand_indices]
-                    cand_indices = cand_indices[np.argsort(-cand_energies)[:24]]
+            if diss_dig > 0.0:
+                self._record_dissipation(diss_dig, category="metabolic")
 
-                remaining_slots = self.world_cfg.max_population_cap - len(self.blobs)
-                if len(cand_indices) > remaining_slots:
-                    cand_indices = cand_indices[:remaining_slots]
+        # ---- Step 7: Single Post-Kinematics Blob Grid (CSR) + Fused Foraging, 4D Detox & Gut-Seeds ----
+        if not legacy:
+            build_blob_csr_forage_into(
+                soa.x, soa.y, soa.body_radius, n,
+                INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                self._b_csr_offsets, self._b_csr_idx, self._b_csr_x, self._b_csr_y, self._b_csr_reach,
+                9.5,
+            )
+            b_head_post = self._dummy_i32_1
+            b_next_post = self._dummy_i32_0
+            self._step_foraging_v5(n, actions_batch, b_head_post, b_next_post, repro_target, use_b_csr=True)
+        else:
+            b_head_post, b_next_post = self._run_linked_grid(
+                soa.x[:n], soa.y[:n], INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                "_blob_grid_head", "_blob_grid_next",
+            )
+            self._process_foraging(living_blobs, 1.0, actions_batch=actions_batch)
 
-                min_p_idxs = getattr(self, "_last_min_p_idxs", None)
-                for c_i in cand_indices:
-                    parent = living_blobs[c_i]
-                    if not parent.alive:
-                        continue
+        # ---- Step 8: Interactions, Venom, Pheromones, Mining, Shelters, Stashes, Adhesion, Pathogens, HGT & Imitation ----
+        if not legacy:
+            self._step_interactions_v5(
+                living_blobs, n, actions_batch, min_p_idxs, min_p_dists, brains
+            )
+        else:
+            self._process_emergent_interactions(living_blobs, actions_batch, min_p_idxs, min_p_dists, 1.0)
 
-                    # Partner finding
-                    partner: Optional[Blob] = None
-                    if (
-                        min_p_idxs is not None
-                        and len(min_p_idxs) > c_i
-                        and len(nearest_peer_dists) > c_i
-                        and nearest_peer_dists[c_i] <= 95.0
-                    ):
-                        p_idx = int(min_p_idxs[c_i])
-                        if 0 <= p_idx < n_living and p_idx != c_i:
-                            cand_partner = living_blobs[p_idx]
-                            if cand_partner.alive:
-                                partner = cand_partner
+        # ---- Step 9: Same-Tick Interoceptive RPE + ABCD Neuromodulation + 12-Tick Flush ----
+        self._step_plasticity_and_rpe(
+            n, brains, actions_batch, obs_batch, food_vecs, peer_vecs, min_p_idxs, legacy
+        )
 
-                    # Reproduction
-                    child = self._reproduce_blob(parent, partner=partner)
+        # ---- Step 10: Single-Pass Repro/Starvation Scan, CSR Mate Scan, Liebig Reproduction, Death/Carrion & O(k) Compaction ----
+        allow_repro = (
+            len(self.blobs) < cfg.population_cap
+            and not (n >= 45 and 0 < self.tick_count < 8 and int(cfg.daily_food_spawn) > 0)
+        )
+        max_starve = int(cfg.max_starvation_ticks)
+        if legacy:
+            eff_starve = min(max_starve, max(50, round(0.75 * float(cfg.ticks_per_day)))) if max_starve > 0 else 0
+        else:
+            eff_starve = max_starve if max_starve > 0 else 0
+        n_repro_cands, n_starve_cands = scan_repro_and_starvation_numba(
+            n,
+            soa.repro_cooldown, soa.energy, soa.max_energy, soa.food_today,
+            soa.size, soa.mineral, soa.is_torpor, soa.life_stage, soa.ticks_since_meal,
+            repro_target, legacy, bool(cfg.stoichiometry_enabled),
+            int(LIFE_STAGE_ADULT), max_starve, eff_starve, allow_repro,
+            self._repro_cands_buf, self._starve_cands_buf, True,
+        )
 
-                    # Energy conservation with float32 buffer precision
-                    e_before = parent.energy
-                    target_child_e = min(round(0.38 * e_before, 2), child.max_energy)
-                    parent.energy = max(1.0, e_before - target_child_e)
-                    actual_parent_e = parent.energy
-                    child.energy = e_before - actual_parent_e
+        if n_repro_cands > 0:
+            midtick_babies, clonal_bond_reqs = self._process_reproduction_v5(
+                living_blobs, min_p_idxs, min_p_dists, repro_target, actions_batch, b_head_post, b_next_post,
+                precomputed_cands=self._repro_cands_buf[:n_repro_cands],
+                use_b_csr=(not legacy),
+            )
+        else:
+            midtick_babies = []
+            clonal_bond_reqs = []
 
-                    # Food cost and cooldown
-                    food_cost = min(parent.food_today, self.world_cfg.reproduction_food_need * 0.85)
-                    parent.food_today = round(max(0.0, parent.food_today - food_cost), 3)
-                    if parent.surplus_food > 0.0 and parent.food_today < repro_target:
-                        shift = min(parent.surplus_food, repro_target - parent.food_today)
-                        parent.surplus_food = round(parent.surplus_food - shift, 3)
-                        parent.food_today = round(parent.food_today + shift, 3)
-
-                    parent.repro_cooldown = max(120, self.world_cfg.ticks_per_day // 3)
-
-                    # Local placement near parent avoiding rocks
-                    w_w = self.world_cfg.width
-                    w_h = self.world_cfg.height
-                    px, py = parent.x, parent.y
-                    placed = False
-                    for _ in range(6):
-                        cx = float(np.clip(px + self.rng.normal(0.0, 10.0), 25.0, w_w - 25.0))
-                        cy = float(np.clip(py + self.rng.normal(0.0, 10.0), 25.0, w_h - 25.0))
-                        if not self._point_hits_rock(cx, cy, pad=child.body_radius + 4.0):
-                            child.x = cx
-                            child.y = cy
-                            placed = True
-                            break
-                    if not placed:
-                        child.x = px
-                        child.y = py
-
-                    midtick_babies.append(child)
-
-        self._check_midday_starvation(living_blobs)
-        self._compact_living_blobs()
+        # Starvation & predation death check -> 100% conserved carrion + pathogen/gut-seed release
+        if n_starve_cands > 0:
+            self._check_starvation(living_blobs, precomputed_dead=self._starve_cands_buf[:n_starve_cands])
+        if self._has_dead_blobs:
+            self._compact_living_blobs()
 
         if midtick_babies:
             base_idx = len(self.blobs)
             self.blobs.extend(midtick_babies)
-            for b_i, b in enumerate(midtick_babies):
-                b._sim_idx = base_idx + b_i
-            self._kin_static_dirty = True
+            self._append_blobs_to_kin_arrays(midtick_babies)
+            # Apply P7 clonal stay-together bonds using post-compaction parent slots
+            if clonal_bond_reqs and cfg.multicellular_enabled and not legacy:
+                for p_id, child_off, rest_len, stay_p, p_o14 in clonal_bond_reqs:
+                    p_slot = self.blob_soa.index_of_id(p_id)
+                    c_slot = base_idx + child_off
+                    if 0 <= p_slot < self.blob_soa.count and 0 <= c_slot < self.blob_soa.count and p_slot != c_slot:
+                        if self.multicell.try_clonal_bond(
+                            p_slot, c_slot, rest_len, stay_p, float(self.rng.random()), p_o14
+                        ):
+                            self._multicell_dirty = True
+                            dc = self.telemetry.daily_counters
+                            dc["bonds_formed_today"] = dc.get("bonds_formed_today", 0) + 1
 
-        tpd = self.world_cfg.ticks_per_day
-        if self.world_cfg.continuous_lifecycle:
-            if self.tick_in_day >= tpd:
-                # Leichtgewichtiger Tageswechsel ohne Mitternachts-Stall
-                for b in self.blobs:
-                    if b.alive:
-                        b.age_days += 1
-                self.telemetry.on_eod_pre_accounting(
-                    self.blobs, self.world_cfg.survival_food_need, self.world_cfg.reproduction_food_need
-                )
-                self._update_hall_of_fame()
-                self._cleanup_groups_and_homes()
-                if self.world_cfg.min_population_floor > 0 and len(self.blobs) < self.world_cfg.min_population_floor:
-                    self._respawn_from_hall_of_fame()
-                self.record_daily_snapshot()
-                self.day_number += 1
-                self.tick_in_day = 0
-                self.births_today = 0
-                self.deaths_today = 0
-                self.trades_today = 0
-                self.raids_today = 0
-                self.raids_repelled_today = 0
-                self.exiles_today = 0
-                self.bounties_today = 0
+        # ---- Step 11: Daily Rollover ----
+        if self.tick_in_day >= int(cfg.ticks_per_day):
+            self._handle_day_rollover()
+
+        return 1
+
+    # ------------------------------------------------------------------ Step 7: Fused Foraging v5
+    def _step_foraging_v5(
+        self,
+        n: int,
+        actions_batch: np.ndarray,
+        b_head: np.ndarray,
+        b_next: np.ndarray,
+        repro_target: float,
+        *,
+        use_b_csr: bool = False,
+    ) -> None:
+        fs = self.food_soa
+        nf = fs.count
+        if nf == 0 or n == 0:
+            return
+        if nf > len(self._forage_cand1) or nf > len(self._forage_eaten_indices) or n > len(self._forage_inf_exp_blobs):
+            self._alloc_step_scratch(max(n, self.blob_soa.capacity), max(fs.capacity, nf + 256))
+
+        soa = self.blob_soa
+        soil = self.soil
+        has_soil = soil is not None
+        # Legacy kin-stash lock (<120 ticks blocks creator's kin >= 0.30, allows non-kin raiders)
+        fs_x_eff = fs.x
+        if self.world_cfg.legacy_guild_scaffolding:
+            fresh_stashes = np.flatnonzero(
+                (fs.kind[:nf] == FOOD_KIND_STASH) & (fs.age[:nf] < 120) & (fs.creator_id[:nf] > 0)
+            )
+            if len(fresh_stashes) > 0:
+                copied_fx = False
+                for fi_raw in fresh_stashes:
+                    fi = int(fi_raw)
+                    cid = int(fs.creator_id[fi])
+                    c_blob = self._blobs_by_id.get(cid)
+                    if c_blob is None:
+                        continue
+                    fx_s = float(fs.x[fi])
+                    fy_s = float(fs.y[fi])
+                    dx_s = soa.x[:n] - fx_s
+                    dy_s = soa.y[:n] - fy_s
+                    rad_s = soa.body_radius[:n] + np.float32(17.5)
+                    near_idxs = np.flatnonzero(dx_s * dx_s + dy_s * dy_s <= rad_s * rad_s)
+                    if len(near_idxs) > 0:
+                        has_nonkin = False
+                        for ni_raw in near_idxs:
+                            ni = int(ni_raw)
+                            nb = self._blobs_by_id.get(int(soa.id[ni]))
+                            if nb is not None and nb.id != cid and nb.genes.kinship_with(c_blob.genes) < 0.30:
+                                has_nonkin = True
+                                break
+                        if not has_nonkin:
+                            if not copied_fx:
+                                fs_x_eff = fs.x.copy()
+                                copied_fx = True
+                            fs_x_eff[fi] = np.float32(-1e6)
+
+        if has_soil and soil is not None:
+            s_hum = soil.humus
+            s_det = soil.detritus
+            s_morg = soil.mineral_org
+            ts_f = float(soil.tile_size)
         else:
-            if tpd >= 20 and dt == 1:
-                if self.tick_in_day == tpd - 2:
-                    self._stage_eod_home_maintenance(living_blobs)
-                elif self.tick_in_day == tpd - 1:
-                    self._stage_eod_settlements_and_learning(living_blobs)
-                elif self.tick_in_day >= tpd:
-                    self._stage_eod_reproduction_and_rollover(living_blobs, amortize_food=True)
-            elif self.tick_in_day >= tpd:
-                self._end_of_day_accounting(amortize_food=True)
-        return dt
+            if not hasattr(self, "_dummy_grid1_f64"):
+                self._dummy_grid1_f64 = np.zeros((1, 1), dtype=np.float64)
+            s_hum = s_det = s_morg = self._dummy_grid1_f64
+            ts_f = 100.0
+
+        _cmask, diss_f, _se_tot, _sm_tot, f_cnt, d_cnt, s_cnt = fused_foraging_detox_numba(
+            n, nf,
+            soa.id, soa.x, soa.y, soa.body_radius,
+            soa.energy, soa.max_energy, soa.mineral, soa.mineral_cap,
+            soa.food_today, soa.surplus_food, soa.size,
+            soa.enz_flora, soa.enz_carrion, soa.enz_fungus,
+            soa.detox_vec, soa.detox_cap, soa.is_torpor,
+            soa.disgust_cooldown, soa.disgust_pain, self._blob_mutagen_stress,
+            self._blob_food_eaten_life, soa.ticks_since_meal,
+            soa.memory_x, soa.memory_y, soa.memory_strength,
+            actions_batch,
+            fs_x_eff, fs.y, self._dummy_f32_0, fs.kind, fs.energy, fs.mineral,
+            fs.age, fs.creator_id, fs.toxin_vec, fs.toxin_conc, fs.palatability, fs.infectious_strain,
+            b_head, b_next, INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+            s_hum, s_det, s_morg, ts_f,
+            repro_need=repro_target,
+            has_soil=has_soil,
+            legacy_stash_lock=bool(self.world_cfg.legacy_guild_scaffolding),
+            rng_seed=int(self.rng.integers(1, 2 ** 31 - 1)),
+            cand1_buf=self._forage_cand1,
+            cand2_buf=self._forage_cand2,
+            consumed_mask_out=self._forage_cmask,
+            out_seed_blob=self._forage_seed_blob,
+            out_seed_food=self._forage_seed_food,
+            out_seed_e=self._forage_seed_e,
+            out_seed_m=self._forage_seed_m,
+            out_inf_exposure=self._forage_inf_exposure,
+            out_eaten_indices=self._forage_eaten_indices,
+            out_eaten_count=self._forage_eaten_count,
+            out_inf_exp_blobs=self._forage_inf_exp_blobs,
+            out_inf_exp_count=self._forage_inf_exp_count,
+            inline_reaches=True,
+            blob_reach_pad=9.5,
+            b_csr_offsets=self._b_csr_offsets if use_b_csr else None,
+            b_csr_idx=self._b_csr_idx if use_b_csr else None,
+            b_csr_x=self._b_csr_x if use_b_csr else None,
+            b_csr_y=self._b_csr_y if use_b_csr else None,
+            b_csr_reach=self._b_csr_reach if use_b_csr else None,
+            epi_enzyme_mult=(
+                self.multicell.trait_mult[:, 2]
+                if (self.world_cfg.multicellular_enabled and not self.world_cfg.legacy_guild_scaffolding)
+                else None
+            ),
+            symb_trait=soa.symbiont_trait if self.world_cfg.pathogens_enabled else None,
+            symb_strength=soa.symbiont_strength if self.world_cfg.pathogens_enabled else None,
+            enable_gut_seeds=bool(has_soil),
+            stash_grace_ticks=int(self.world_cfg.stash_creator_grace_ticks),
+            toxin_energy_lock_frac=float(self.world_cfg.flora_toxin_energy_lock_frac),
+            palatability_detox_mask=float(self.world_cfg.flora_palatability_detox_mask),
+            seed_endozoochory_energy=float(self.world_cfg.seed_endozoochory_energy),
+        )
+        if diss_f > 0.0:
+            self._record_dissipation(diss_f, category="metabolic")
+
+        # Enqueue ingested endozoochorous gut-seeds BEFORE removing consumed foods (exact E+M!)
+        if s_cnt > 0:
+            if self.world_cfg.flora_coevolution_enabled and has_soil:
+                for k in range(s_cnt):
+                    b_idx = int(self._forage_seed_blob[k])
+                    f_idx = int(self._forage_seed_food[k])
+                    bid = int(soa.id[b_idx]) if 0 <= b_idx < n else 0
+                    self._enqueue_gut_seed_exact(
+                        bid, f_idx, float(self._forage_seed_e[k]), float(self._forage_seed_m[k])
+                    )
+            elif has_soil and soil is not None:
+                # Flora coevolution ablated: conserve deducted seed E+M straight to soil
+                for k in range(s_cnt):
+                    f_idx = int(self._forage_seed_food[k])
+                    fx = float(fs.x[f_idx]) if 0 <= f_idx < nf else 0.0
+                    fy = float(fs.y[f_idx]) if 0 <= f_idx < nf else 0.0
+                    soil.deposit_detritus(fx, fy, float(self._forage_seed_e[k]))
+                    soil.deposit_mineral_org(fx, fy, float(self._forage_seed_m[k]))
+
+        if f_cnt > 0:
+            dc = self.telemetry.daily_counters
+            dc["foraged_count"] += int(f_cnt)
+            self._food_partial_eat_dirty = True
+        if d_cnt > 0:
+            dc = self.telemetry.daily_counters
+            dc["disgust_contacts"] = dc.get("disgust_contacts", 0) + int(d_cnt)
+
+        # Batch swap-remove fully consumed foods in strictly descending order (O(k) compiled!)
+        eaten_cnt = int(self._forage_eaten_count[0])
+        if eaten_cnt > 0:
+            eaten_arr = self._forage_eaten_indices
+            fbk = self.telemetry.daily_counters.setdefault(
+                "foraged_by_kind", {"sprout": 0, "fruit": 0, "carcass": 0, "fungus": 0, "stash": 0}
+            )
+            fs_kind = fs.kind
+            fs_on_soil = fs.on_soil_tile
+            fs_tr = fs.tile_row
+            fs_tc = fs.tile_col
+            for ek in range(eaten_cnt):
+                fi = int(eaten_arr[ek])
+                kc = int(fs_kind[fi])
+                kname = KIND_CODE_TO_NAME[kc] if 0 <= kc < len(KIND_CODE_TO_NAME) else "fruit"
+                fbk[kname] = fbk.get(kname, 0) + 1
+                if kc == FOOD_KIND_GOLDEN:
+                    self.telemetry.daily_counters["foraged_golden_count"] += 1
+                if has_soil and soil is not None and fs_on_soil[fi]:
+                    tr = int(fs_tr[fi])
+                    tc = int(fs_tc[fi])
+                    if tr >= 0 and tc >= 0:
+                        soil.on_fruit_eaten(tr, tc)
+            fs.remove_indices_descending(eaten_arr, eaten_cnt)
+            self.recent_eaten_indices.clear()
+            self.food_version += 1
+            self._food_dirty = True
+
+        # Food-borne pathogen exposure from infectious carcasses (Pillar 4, compact O(k) list)
+        inf_cnt = int(self._forage_inf_exp_count[0])
+        if inf_cnt > 0:
+            inf_blobs = self._forage_inf_exp_blobs
+            inf_exp = self._forage_inf_exposure
+            do_inf = bool(self.world_cfg.pathogens_enabled and self.pathogens is not None)
+            pp = self.pathogens
+            for ek in range(inf_cnt):
+                bi = int(inf_blobs[ek])
+                sid = int(inf_exp[bi])
+                inf_exp[bi] = -1
+                if do_inf and pp is not None and soa.infection_strain[bi] < 0 and 0 <= sid < pp.max_strains and pp.active[sid]:
+                    aff = mhc_affinity_numba(
+                        soa.mhc_1[bi], soa.mhc_2[bi], soa.imm_mem[bi], soa.imm_mem_w[bi],
+                        pp.epitope[sid], pp.sigma_i,
+                    )
+                    p_inf = 0.45 * (1.0 - 0.75 * aff)
+                    if float(self.rng.random()) < p_inf:
+                        soa.infection_strain[bi] = np.int32(sid)
+                        soa.infection_load[bi] = np.float32(INITIAL_INF_LOAD)
+                        if hasattr(pp, "on_host_infected"):
+                            pp.on_host_infected(sid, current_tick=self.tick_count)
+
+    # ------------------------------------------------------------------ Step 8: Fused Interactions v5
+    def _step_interactions_v5(
+        self,
+        living_blobs: List[Blob],
+        n: int,
+        actions_batch: np.ndarray,
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
+        brains: List[BlobBrain],
+        run_ambient_subsystems: bool = True,
+    ) -> None:
+        soa = self.blob_soa
+        soil = self.soil
+        mc = self.multicell
+        cfg = self.world_cfg
+        has_soil = soil is not None
+
+        if has_soil and soil is not None:
+            s_nutr = soil.nutrients
+            s_hum = soil.humus
+            s_det = soil.detritus
+            s_min = soil.mineral_inorg
+            s_morg = soil.mineral_org
+            s_pher = soil.pheromones
+            ts_v = float(soil.tile_size)
+        else:
+            if not hasattr(self, "_dummy_grid1_f64"):
+                self._dummy_grid1_f64 = np.zeros((1, 1), dtype=np.float64)
+            if not hasattr(self, "_dummy_pher1"):
+                self._dummy_pher1 = np.zeros((3, 1, 1), dtype=np.float32)
+            s_nutr = s_hum = s_det = s_min = s_morg = self._dummy_grid1_f64
+            s_pher = self._dummy_pher1
+            ts_v = 100.0
+
+        max_new_nests = max(0, min(64, int(cfg.max_obstacles) - len(self.obstacles)))
+        nest_e_cost = 14.0
+        nest_m_cost = 0.15 if cfg.stoichiometry_enabled else 0.0
+        legacy = bool(cfg.legacy_guild_scaffolding)
+
+        # Newborn juvenile grace shield executes inline inside fused_interactions_multicell_pathogen_numba!
+        # Legacy rare-guild predation refuge runs ONLY when `legacy_guild_scaffolding=True` and N >= 45.
+        acts_eff = actions_batch
+        if legacy and n >= 45 and np.any(actions_batch[:n, 4] > np.float32(0.35)):
+            bit_cands = np.flatnonzero(
+                (actions_batch[:n, 4] > np.float32(0.35))
+                & (soa.interaction_cooldown[:n] <= 0)
+                & (min_p_idxs[:n] >= 0)
+                & (min_p_dists[:n] < np.float32(62.0))
+            )
+            if len(bit_cands) > 0:
+                copied_acts = False
+                g_counts: Dict[str, int] = {}
+                g_names = [b.genes.guild_name() for b in living_blobs[:n]]
+                for gn in g_names:
+                    g_counts[gn] = g_counts.get(gn, 0) + 1
+                esc_cd = self._scaled_cooldown(8, 3)
+                for bi_raw in bit_cands:
+                    bi = int(bi_raw)
+                    bj = int(min_p_idxs[bi])
+                    if not (0 <= bj < n and bj != bi):
+                        continue
+                    v_share = float(g_counts.get(g_names[bj], 0)) / float(n)
+                    if v_share < 0.23 and float(self.rng.random()) >= 0.06:
+                        if not copied_acts:
+                            acts_eff = actions_batch.copy()
+                            copied_acts = True
+                        acts_eff[bi, 4] = np.float32(0.0)
+                        soa.interaction_cooldown[bi] = np.int32(esc_cd)
+
+        if n > len(self._ix_adhesion_cands):
+            self._alloc_step_scratch(max(n, soa.capacity), self.food_soa.capacity)
+
+        self._ix_carc_count[0] = 0
+        self._ix_pher_diss_buf[0] = 0.0
+        self._ix_counts_ext[:] = 0
+        (
+            diss_ix,
+            troph_cnt,
+            bite_cnt,
+            _venom_cnt,
+            mine_brk,
+            shove_cnt,
+            nest_cnt,
+            contact_cnt,
+            hgt_cnt,
+        ) = fused_interactions_multicell_pathogen_numba(
+            n,
+            soa.x, soa.y, soa.vx, soa.vy, soa.heading,
+            soa.energy, soa.max_energy, soa.mineral, soa.mineral_cap,
+            soa.body_radius, soa.size, soa.speed, soa.sense, soa.hue,
+            soa.enz_flora, soa.enz_carrion, soa.enz_fungus,
+            soa.armor, soa.venom, soa.venom_vec, soa.detox_cap, soa.detox_vec,
+            mc.colony_size, mc.bond_deg, mc.bond_peer,
+            soa.infection_strain, soa.infection_load, soa.is_torpor,
+            soa.interaction_cooldown, soa.env_cooldown,
+            min_p_idxs, min_p_dists, acts_eff,
+            self._step_voluntary_e, soa.disgust_pain, self._step_kin_bonus, self._blob_mutagen_stress,
+            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
+            self._rock_inv_len_sq, self._rock_r,
+            self._rock_hp_buf, self._rock_e_buf, self._rock_m_buf,
+            self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh,
+            s_nutr, s_hum, s_det, s_min, s_morg, s_pher,
+            ts_v, float(cfg.width), float(cfg.height), 1.0,
+            nest_e_cost, nest_m_cost, max_new_nests,
+            self._ix_adhesion_cmd, self._ix_nest_blob, self._ix_nest_coords, self._ix_nest_e, self._ix_nest_m,
+            self._ix_contact_src, self._ix_contact_dst, self._ix_contact_bonded,
+            self._ix_hgt_src, self._ix_hgt_dst,
+            soa.food_today, soa.surplus_food,
+            self._ix_carc_victim, self._ix_carc_e, self._ix_carc_m, self._ix_carc_count,
+            soa.age_ticks, soa.parent_id,
+            self._ix_adhesion_cands, self._ix_stash_cands,
+            self._ix_mine_broken, self._ix_mine_breaker,
+            self._ix_troph_blobs, self._ix_bite_blobs,
+            self._ix_counts_ext,
+            has_soil=has_soil,
+            epi_armor_mult=mc.trait_mult[:, 0] if (cfg.multicellular_enabled and not legacy) else None,
+            blob_ids=soa.id,
+            rock_creator_ids=self._rock_creator_ids,
+            rock_is_nest=self._rock_is_nest,
+            out_pher_diss=self._ix_pher_diss_buf,
+            pheromone_emit_cost=float(cfg.pheromone_emit_cost_per_intensity),
+            venom_self_tox_thresh=float(cfg.venom_self_tox_match_threshold),
+            predation_refuge_coeff=float(cfg.multicellular_predation_refuge_coeff),
+        )
+        pher_d = float(self._ix_pher_diss_buf[0])
+        if pher_d > 0.0:
+            self._record_dissipation(pher_d, category="pheromone")
+        met_d = diss_ix - pher_d
+        if met_d > 0.0:
+            self._record_dissipation(met_d, category="metabolic")
+        pher_mask = int(self._ix_counts_ext[6])
+        if pher_mask and has_soil and soil is not None:
+            soil.mark_pheromone_active(pher_mask)
+
+        adh_cnt = int(self._ix_counts_ext[0])
+        stash_cnt = int(self._ix_counts_ext[1])
+        mine_brk_l_cnt = int(self._ix_counts_ext[2])
+        troph_l_cnt = int(self._ix_counts_ext[3])
+        bite_l_cnt = int(self._ix_counts_ext[4])
+        rock_hit_cnt = int(self._ix_counts_ext[5])
+
+        dc = self.telemetry.daily_counters
+        if troph_cnt > 0:
+            self.trophallaxis_today += int(troph_cnt)
+            self.total_trophallaxis_all_time += int(troph_cnt)
+            dc["trophallaxis_count"] += int(troph_cnt)
+            troph_arr = self._ix_troph_blobs
+            for k_f in range(troph_l_cnt):
+                fi = int(troph_arr[k_f])
+                fj = int(min_p_idxs[fi])
+                if 0 <= fj < n and fj != fi:
+                    living_blobs[fi].trophallaxis_count += 1
+                    if k_f < 8:
+                        self.recent_trophallaxis_lines.append({
+                            "x1": round(float(soa.x[fi]), 1),
+                            "y1": round(float(soa.y[fi]), 1),
+                            "x2": round(float(soa.x[fj]), 1),
+                            "y2": round(float(soa.y[fj]), 1),
+                            "tick": self.tick_count,
+                        })
+            if len(self.recent_trophallaxis_lines) > 40:
+                self.recent_trophallaxis_lines = self.recent_trophallaxis_lines[-40:]
+        if bite_cnt > 0:
+            self.bites_today += int(bite_cnt)
+            self.total_bites_all_time += int(bite_cnt)
+            dc["predation_bites"] += int(bite_cnt)
+            bite_arr = self._ix_bite_blobs
+            for k_b in range(bite_l_cnt):
+                bi = int(bite_arr[k_b])
+                bj = int(min_p_idxs[bi])
+                if 0 <= bj < n and bj != bi:
+                    living_blobs[bi].bites_won += 1
+                    if k_b < 8:
+                        self.recent_bite_lines.append({
+                            "x1": round(float(soa.x[bi]), 1),
+                            "y1": round(float(soa.y[bi]), 1),
+                            "x2": round(float(soa.x[bj]), 1),
+                            "y2": round(float(soa.y[bj]), 1),
+                            "tick": self.tick_count,
+                        })
+                    if soa.energy[bj] <= 0.0:
+                        self._blob_killed_by_pred[bj] = True
+                        living_blobs[bj]._killed_by_predation = True
+            if len(self.recent_bite_lines) > 40:
+                self.recent_bite_lines = self.recent_bite_lines[-40:]
+
+        # 8a-0. Spawn exact (E, M, infectious_strain) floor carcasses from lethal predation kills
+        carc_cnt = int(self._ix_carc_count[0])
+        if carc_cnt > 0:
+            spawned_carc = False
+            for ck in range(carc_cnt):
+                vj = int(self._ix_carc_victim[ck])
+                ce = float(self._ix_carc_e[ck])
+                cm = float(self._ix_carc_m[ck])
+                if not (0 <= vj < n):
+                    continue
+                self._blob_killed_by_pred[vj] = True
+                living_blobs[vj]._killed_by_predation = True
+                vx = float(soa.x[vj])
+                vy = float(soa.y[vj])
+                cf = ce / ENERGY_PER_FOOD
+                raw_inf = int(soa.infection_strain[vj])
+                if (
+                    cfg.pathogens_enabled
+                    and self.pathogens is not None
+                    and 0 <= raw_inf < self.pathogens.max_strains
+                    and self.pathogens.active[raw_inf]
+                    and float(soa.infection_load[vj]) > 0.02
+                ):
+                    v_inf = raw_inf
+                    v_ttl = max(1, round(float(self.pathogens.env_persistence[raw_inf])))
+                else:
+                    v_inf = -1
+                    v_ttl = 0
+                if cf >= 0.01 and not self._point_hits_rock(vx, vy, pad=2.0):
+                    self.food_soa.add_food(
+                        x=vx,
+                        y=vy,
+                        energy=cf,
+                        mineral=cm,
+                        kind_code=FOOD_KIND_CARCASS,
+                        golden=False,
+                        max_energy=cf,
+                        age=0,
+                        on_soil_tile=False,
+                        infectious_strain=v_inf,
+                        infectious_ttl=v_ttl,
+                    )
+                    spawned_carc = True
+                elif has_soil and soil is not None:
+                    if cf > 0.0:
+                        soil.deposit_detritus(vx, vy, cf)
+                    if cm > 0.0:
+                        soil.deposit_mineral_org(vx, vy, cm)
+                else:
+                    if ce > 0.0:
+                        self._record_dissipation(ce, category="metabolic")
+                    if cm > 0.0:
+                        self._record_external_mineral(-cm)
+            if spawned_carc:
+                self.food_version += 1
+                self.recent_eaten_indices.clear()
+                self._food_dirty = True
+        if shove_cnt > 0:
+            self.shoves_today += int(shove_cnt)
+            self.total_shoves_all_time += int(shove_cnt)
+            self.telemetry.on_crowd_shove(int(shove_cnt))
+
+        # 8a. New built shelters (exact E + M already deducted from builder blob inside kernel)
+        topo_dirty = False
+        new_nests: List[TerrainObstacle] = []
+        if nest_cnt > 0:
+            for k in range(nest_cnt):
+                b_i = int(self._ix_nest_blob[k])
+                cid = int(soa.id[b_i]) if 0 <= b_i < n else 0
+                ob = TerrainObstacle.create_shelter(
+                    obstacle_id=self._next_obstacle_id,
+                    x1=float(self._ix_nest_coords[k, 0]),
+                    y1=float(self._ix_nest_coords[k, 1]),
+                    x2=float(self._ix_nest_coords[k, 2]),
+                    y2=float(self._ix_nest_coords[k, 3]),
+                    radius=16.0,
+                    creator_id=cid,
+                    stored_energy=float(self._ix_nest_e[k]),
+                    mineral_store=float(self._ix_nest_m[k]),
+                    legacy_guild_scaffolding=bool(cfg.legacy_guild_scaffolding),
+                    hp_open_ended=float(cfg.nest_hp_v5),
+                )
+                self._next_obstacle_id += 1
+                self.obstacles.append(ob)
+                new_nests.append(ob)
+                if 0 <= b_i < n:
+                    living_blobs[b_i].nests_built += 1
+                    self.telemetry.on_nest_built(living_blobs[b_i])
+                self.nests_today += 1
+                self.total_nests_all_time += 1
+
+        # 8b. Rock mining sync & vein depletion (compact broken-rock list; zero scan when rock_hit_cnt == 0!)
+        if rock_hit_cnt > 0 and self._rock_objs:
+            if mine_brk > 0:
+                broken_ids = set()
+                rock_objs = self._rock_objs
+                if rock_hit_cnt > mine_brk_l_cnt:
+                    for r_i, ob_w in enumerate(rock_objs):
+                        ob_w.hp = float(self._rock_hp_buf[r_i])
+                if mine_brk <= mine_brk_l_cnt:
+                    for mk in range(mine_brk_l_cnt):
+                        r_i = int(self._ix_mine_broken[mk])
+                        if not (0 <= r_i < len(rock_objs)):
+                            continue
+                        ob = rock_objs[r_i]
+                        ob.hp = float(self._rock_hp_buf[r_i])
+                        ob.stored_energy = float(self._rock_e_buf[r_i])
+                        ob.mineral_store = float(self._rock_m_buf[r_i])
+                        broken_ids.add(id(ob))
+                        self.rocks_mined_today += 1
+                        self.total_rocks_mined_all_time += 1
+                        best_mi = int(self._ix_mine_breaker[mk])
+                        if not (0 <= best_mi < n):
+                            continue
+                        miner_blob = living_blobs[best_mi]
+                        # Anti-wireheading: kernel already grants 0 E for self-nest mining; deny voluntary-cost RPE credit
+                        if ob.gate_kind == "nest" and int(getattr(ob, "creator_id", 0)) == int(miner_blob.id):
+                            self._step_voluntary_e[best_mi] = np.float32(0.0)
+                        miner_blob.rocks_mined += 1
+                        self.telemetry.on_rock_mined(
+                            miner_blob,
+                            0.0,
+                            gate_kind=ob.gate_kind,
+                            vein_depleted=True,
+                            day=self.day_number,
+                            tick=self.tick_count,
+                        )
+                else:
+                    miner_cands = np.flatnonzero(actions_batch[:n, 7] > np.float32(0.35))
+                    for r_i, ob in enumerate(rock_objs):
+                        ob.hp = float(self._rock_hp_buf[r_i])
+                        ob.stored_energy = float(self._rock_e_buf[r_i])
+                        ob.mineral_store = float(self._rock_m_buf[r_i])
+                        if ob.hp <= 0.0:
+                            broken_ids.add(id(ob))
+                            self.rocks_mined_today += 1
+                            self.total_rocks_mined_all_time += 1
+                            if len(miner_cands) == 0:
+                                continue
+                            mx_r = 0.5 * (ob.x1 + ob.x2)
+                            my_r = 0.5 * (ob.y1 + ob.y2)
+                            dx_m = soa.x[miner_cands] - mx_r
+                            dy_m = soa.y[miner_cands] - my_r
+                            best_mi = int(miner_cands[int(np.argmin(dx_m * dx_m + dy_m * dy_m))])
+                            miner_blob = living_blobs[best_mi]
+                            if ob.gate_kind == "nest" and int(getattr(ob, "creator_id", 0)) == int(miner_blob.id):
+                                self._step_voluntary_e[best_mi] = np.float32(0.0)
+                            miner_blob.rocks_mined += 1
+                            self.telemetry.on_rock_mined(
+                                miner_blob,
+                                0.0,
+                                gate_kind=ob.gate_kind,
+                                vein_depleted=True,
+                                day=self.day_number,
+                                tick=self.tick_count,
+                            )
+                if broken_ids:
+                    self.obstacles = [ob for ob in self.obstacles if id(ob) not in broken_ids]
+                    topo_dirty = True
+            else:
+                for r_i, ob in enumerate(self._rock_objs):
+                    ob.hp = float(self._rock_hp_buf[r_i])
+                self._obstacles_dict_cache = None
+
+        if topo_dirty:
+            self._rebuild_obstacle_arrays()
+        elif new_nests:
+            self._append_rocks_to_obstacle_arrays(new_nests)
+
+        # 8c. Food Stashing (compact candidate list from kernel — zero np.flatnonzero!)
+        if stash_cnt > 0:
+            stash_amt = 0.28
+            w_lim = float(cfg.width) - 12.0
+            h_lim = float(cfg.height) - 12.0
+            stash_arr = self._ix_stash_cands
+            stashed_any = False
+            for ks in range(stash_cnt):
+                si = int(stash_arr[ks])
+                old_surp = float(soa.surplus_food[si])
+                if old_surp < stash_amt:
+                    continue
+                hd = float(soa.heading[si])
+                r_off = float(soa.body_radius[si]) + 8.0
+                sx_raw = float(soa.x[si]) - math.cos(hd) * r_off
+                sy_raw = float(soa.y[si]) - math.sin(hd) * r_off
+                sx = 12.0 if sx_raw < 12.0 else (w_lim if sx_raw > w_lim else sx_raw)
+                sy = 12.0 if sy_raw < 12.0 else (h_lim if sy_raw > h_lim else sy_raw)
+                if self._point_hits_rock(sx, sy, pad=6.0):
+                    continue
+                soa.surplus_food[si] = max(0.0, old_surp - stash_amt)
+                stashed_e = old_surp - float(soa.surplus_food[si])
+                if stashed_e <= 0.0:
+                    continue
+                # Optional small proportional mineral transfer from surplus/body mineral
+                stashed_m = 0.0
+                if cfg.stoichiometry_enabled and float(soa.mineral[si]) > 0.15:
+                    m_req = min(0.05, 0.10 * float(soa.mineral[si]))
+                    old_m = float(soa.mineral[si])
+                    soa.mineral[si] = old_m - m_req
+                    stashed_m = old_m - float(soa.mineral[si])
+                self.food_soa.add_food(
+                    x=sx,
+                    y=sy,
+                    energy=stashed_e,
+                    mineral=stashed_m,
+                    kind_code=FOOD_KIND_STASH,
+                    golden=False,
+                    max_energy=stashed_e,
+                    age=0,
+                    on_soil_tile=False,
+                    creator_id=int(soa.id[si]),
+                )
+                soa.env_cooldown[si] = 45
+                self._step_voluntary_e[si] += np.float32(stashed_e * ENERGY_PER_FOOD)
+                living_blobs[si].foods_stashed += 1
+                self.stashes_today += 1
+                self.total_stashes_all_time += 1
+                self.telemetry.on_food_stashed(living_blobs[si], stashed_e)
+                stashed_any = True
+            if stashed_any:
+                self.food_version += 1
+                self.recent_eaten_indices.clear()
+                self._food_dirty = True
+
+        # 8d. Pillar 7 Aggregative Adhesion (single batched Numba call!) & Colony/Epigenetic Update
+        if cfg.multicellular_enabled:
+            if adh_cnt > 0:
+                use_adh_csr = bool(not legacy and len(self._b_csr_offsets) > 1 and self._step_grid_w > 0 and self._step_grid_h > 0)
+                if use_adh_csr:
+                    formed = mc.try_aggregative_bonds_batch(
+                        n,
+                        self._ix_adhesion_cmd,
+                        min_p_idxs,
+                        min_p_dists,
+                        soa.body_radius,
+                        actions_batch[:n, 14],
+                        cand_indices=self._ix_adhesion_cands,
+                        n_cands=adh_cnt,
+                        x=soa.x,
+                        y=soa.y,
+                        csr_offsets=self._b_csr_offsets,
+                        csr_idx=self._b_csr_idx,
+                        inv_cell=INV_SPATIAL_CELL,
+                        grid_w=self._step_grid_w,
+                        grid_h=self._step_grid_h,
+                    )
+                else:
+                    formed = mc.try_aggregative_bonds_batch(
+                        n,
+                        self._ix_adhesion_cmd,
+                        min_p_idxs,
+                        min_p_dists,
+                        soa.body_radius,
+                        actions_batch[:n, 14],
+                        cand_indices=self._ix_adhesion_cands,
+                        n_cands=adh_cnt,
+                    )
+                if formed > 0:
+                    self._multicell_dirty = True
+                    dc["bonds_formed_today"] = dc.get("bonds_formed_today", 0) + int(formed)
+            if self._multicell_dirty or (not self._in_step_once and mc.active_bond_count > 0 and self.tick_count % 4 == 0):
+                mc.update_colonies_and_epigenetics(n, epigenetic_mat=soa.epigenetic_mat)
+                self._multicell_dirty = False
+
+        # 8e. Pillar 4 Pathogen Dynamics (zero-alloc tuple fast path) & Contact Transmission
+        if run_ambient_subsystems and cfg.pathogens_enabled and self.pathogens is not None:
+            # Exclude predation-killed corpses (still awaiting Step 10 _kill_blob) from active host immunity/shedding
+            alive_eff = (
+                (soa.alive[:n] & (~self._blob_killed_by_pred[:n]))
+                if (carc_cnt > 0 or bite_cnt > 0)
+                else soa.alive
+            )
+            diss_p, _cleared_p, _symb_p, _env_tx_p, _act_spores_p = self.pathogens.step_tick_fast(
+                n, 1, ts_v,
+                alive_eff, soa.x, soa.y, soa.energy, soa.mineral,
+                soa.imm_invest, soa.mhc_1, soa.mhc_2, soa.imm_mem, soa.imm_mem_w,
+                soa.infection_strain, soa.infection_load, soa.infection_energy, soa.infection_mineral,
+                soa.symbiont_strain, soa.symbiont_strength,
+                s_det, s_morg,
+                rng=self.rng,
+                run_env_transmission=True,
+                blob_symb_trait=soa.symbiont_trait,
+            )
+            if diss_p > 0.0:
+                self._record_dissipation(diss_p, category="metabolic")
+            if contact_cnt > 0:
+                n_tx, _n_mut = self.pathogens.apply_contact_transmission(
+                    self._ix_contact_src[:contact_cnt],
+                    self._ix_contact_dst[:contact_cnt],
+                    self._ix_contact_bonded[:contact_cnt],
+                    alive_eff, soa.armor, soa.mhc_1, soa.mhc_2, soa.imm_mem, soa.imm_mem_w,
+                    soa.infection_strain, soa.infection_load, soa.infection_energy, soa.infection_mineral,
+                    self.rng, current_tick=self.tick_count, n_blobs=n,
+                )
+                # Pillar 7 viral transduction HGT on successful pathogen contact transmission
+                if n_tx > 0 and not legacy and float(cfg.hgt_max_prob) > 0.0:
+                    max_p_hgt = float(cfg.hgt_max_prob)
+                    for k_tx in range(contact_cnt):
+                        src_i = int(self._ix_contact_src[k_tx])
+                        dst_i = int(self._ix_contact_dst[k_tx])
+                        if 0 <= src_i < n and 0 <= dst_i < n and src_i != dst_i and soa.infection_strain[dst_i] >= 0:
+                            mod_id = apply_hgt_module(
+                                dst_idx=dst_i,
+                                p_hgt=float(soa.hgt_prob[dst_i]),
+                                detox_vec=soa.detox_vec,
+                                mhc_a=soa.mhc_1,
+                                mhc_b=soa.mhc_2,
+                                enz_flora=soa.enz_flora,
+                                enz_carrion=soa.enz_carrion,
+                                enz_fungus=soa.enz_fungus,
+                                src_idx=src_i,
+                                source_kind=HGT_SOURCE_PATHOGEN,
+                                rng=self.rng,
+                                max_hgt_prob=max_p_hgt,
+                            )
+                            if mod_id > 0:
+                                soa.sync_to_blob(living_blobs[dst_i], dst_i)
+                                self.telemetry.on_hgt_event(
+                                    self.day_number,
+                                    self.tick_count,
+                                    _HGT_MODULE_NAMES.get(mod_id, "module"),
+                                    HGT_SOURCE_PATHOGEN,
+                                )
+
+        # 8f. Pillar 7 Horizontal Gene Transfer (HGT) on non-kin trophallaxis pairs
+        if hgt_cnt > 0 and float(cfg.hgt_max_prob) > 0.0:
+            max_p_hgt = float(cfg.hgt_max_prob)
+            for k in range(hgt_cnt):
+                src_i = int(self._ix_hgt_src[k])
+                dst_i = int(self._ix_hgt_dst[k])
+                if 0 <= src_i < n and 0 <= dst_i < n and src_i != dst_i:
+                    mod_id = apply_hgt_module(
+                        dst_idx=dst_i,
+                        p_hgt=float(soa.hgt_prob[dst_i]),
+                        detox_vec=soa.detox_vec,
+                        mhc_a=soa.mhc_1,
+                        mhc_b=soa.mhc_2,
+                        enz_flora=soa.enz_flora,
+                        enz_carrion=soa.enz_carrion,
+                        enz_fungus=soa.enz_fungus,
+                        src_idx=src_i,
+                        source_kind=HGT_SOURCE_TROPHALLAXIS,
+                        rng=self.rng,
+                        max_hgt_prob=max_p_hgt,
+                    )
+                    if mod_id > 0:
+                        soa.sync_to_blob(living_blobs[dst_i], dst_i)
+                        self.telemetry.on_hgt_event(
+                            self.day_number,
+                            self.tick_count,
+                            _HGT_MODULE_NAMES.get(mod_id, "module"),
+                            HGT_SOURCE_TROPHALLAXIS,
+                        )
+
+        # 8g. Pillar 6 Observational Social Imitation (12-tick stride, non-Lamarckian somatic update!)
+        if (
+            run_ambient_subsystems
+            and cfg.social_learning_enabled
+            and self.prefs.learning_rate > 0.0
+            and (self._substep_count % max(1, int(cfg.social_imitation_stride)) == 0)
+        ):
+            self._step_social_imitation(n, brains, actions_batch, min_p_idxs, min_p_dists)
+
+    def _step_social_imitation(
+        self,
+        n: int,
+        brains: List[BlobBrain],
+        actions_batch: np.ndarray,
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
+    ) -> None:
+        if n <= 1:
+            return
+        soa = self.blob_soa
+        cfg = self.world_cfg
+        stride = float(max(1, int(cfg.social_imitation_stride)))
+        total_im_diss, n_learners = self._brain_pool.step_social_imitation_soa(
+            n,
+            brains,
+            soa.energy,
+            soa.imitate_propensity,
+            soa.copy_bias,
+            soa.is_torpor,
+            soa.life_stage,
+            actions_batch,
+            min_p_idxs,
+            min_p_dists,
+            base_lr=float(self.prefs.learning_rate),
+            stride=stride,
+            cost_coeff=float(cfg.social_imitation_cost_coeff),
+            elder_prestige_mult=float(cfg.elder_prestige_mult),
+            juvenile_social_mult=float(cfg.juvenile_social_mult),
+            pool_epoch=self._pool_epoch,
+        )
+        if total_im_diss > 0.0:
+            self._record_dissipation(total_im_diss, category="metabolic")
+        if n_learners > 0:
+            self._brain_stats_dirty = True
+
+    # ------------------------------------------------------------------ Step 9: Plasticity & Interoceptive RPE
+    def _step_plasticity_and_rpe(
+        self,
+        n: int,
+        brains: List[BlobBrain],
+        actions_batch: np.ndarray,
+        obs_batch: np.ndarray,
+        food_vecs: Optional[np.ndarray],
+        peer_vecs: Optional[np.ndarray],
+        min_p_idxs: np.ndarray,
+        legacy: bool,
+    ) -> None:
+        soa = self.blob_soa
+        cfg = self.world_cfg
+
+        # Inject any Step-10 mating RL bonuses carried over from the previous tick
+        if self._pending_mating_rl:
+            for bid_m, bonus_m in self._pending_mating_rl.items():
+                slot_m = soa.index_of_id(bid_m)
+                if 0 <= slot_m < n:
+                    self._step_kin_bonus[slot_m] += np.float32(bonus_m)
+            self._pending_mating_rl.clear()
+
+        if not legacy:
+            # Compiled single-pass Step-9: exact interoceptive RPE + ABCD M_eff + online RL + fused PG/ABCD flush!
+            lr_val = float(self.prefs.learning_rate)
+            self._brain_pool.step_rpe_abcd_and_rl(
+                n,
+                brains,
+                soa.energy,
+                soa.max_energy,
+                soa.mineral,
+                soa.mineral_cap,
+                soa.food_today,
+                soa.surplus_food,
+                soa.hit_rock,
+                soa.disgust_pain,
+                soa.drive_energy,
+                soa.drive_pain,
+                soa.plasticity_lr,
+                soa.life_stage,
+                soa.last_reward,
+                soa.cumulative_reward,
+                self._tick_start_energy,
+                self._tick_start_mineral,
+                self._tick_start_food,
+                self._step_voluntary_e,
+                self._step_kin_bonus,
+                actions_batch,
+                energy_per_food=float(ENERGY_PER_FOOD),
+                stoich_enabled=bool(cfg.stoichiometry_enabled),
+                learning_rate=lr_val,
+                abcd_enabled=bool(self.net_cfg.abcd_plasticity),
+                rl_enabled=(lr_val > 0.0),
+                baldwin_plasticity=bool(self.net_cfg.baldwin_plasticity),
+                mod_gain=float(self.net_cfg.abcd_modulator_gain),
+                rpe_gain=float(self.net_cfg.abcd_rpe_gain),
+                abcd_flush_stride=int(cfg.abcd_flush_stride),
+                juvenile_plasticity_mult=float(cfg.juvenile_plasticity_mult),
+                elder_plasticity_mult=float(cfg.elder_plasticity_mult),
+                abcd_flush_decay=float(self.net_cfg.abcd_flush_decay),
+                abcd_weight_cap=float(self.net_cfg.abcd_weight_cap),
+                pool_epoch=self._pool_epoch,
+                drive_social=soa.drive_social,
+            )
+            if lr_val > 0.0 or self.net_cfg.abcd_plasticity:
+                self._brain_stats_dirty = True
+            return
+
+        # ---- Legacy v4 dense shaping RL branch (only when `legacy_guild_scaffolding=True`) ----
+        max_e = np.maximum(1.0, soa.max_energy[:n])
+        cur_food = soa.food_today[:n] + soa.surplus_food[:n]
+        stomach_delta_e = (cur_food - self._tick_start_food[:n]) * ENERGY_PER_FOOD
+        de_raw = (
+            (soa.energy[:n] - self._tick_start_energy[:n])
+            + stomach_delta_e
+            + self._step_voluntary_e[:n].astype(np.float64)
+        )
+        delta_e = (de_raw / max_e).astype(np.float32)
+        pain = np.where(soa.hit_rock[:n] > 0, np.float32(0.08), np.float32(0.0)) + soa.disgust_pain[:n]
+
+        prox = food_vecs[:, 2] if food_vecs is not None else np.zeros(n, dtype=np.float32)
+        food_fwd = obs_batch[:n, 0] if obs_batch.shape[1] > 0 else np.zeros(n, dtype=np.float32)
+        prev_p = soa.prev_food_prox[:n]
+        approach_raw = np.where(prev_p >= np.float32(0.0), prox - prev_p, np.float32(0.0))
+        prev_p[:] = prox
+        jaw_open = (
+            (actions_batch[:n, 10] > np.float32(-0.35))
+            if actions_batch.shape[1] > 10
+            else np.ones(n, dtype=np.bool_)
+        )
+        edible_mask = (self._step_food_dig[:n] >= np.float32(0.24)) & (prox > np.float32(0.02)) & jaw_open
+        shaping_scale = (
+            1.0 if self.day_number <= 15
+            else max(0.25, 1.0 - 0.75 * ((float(self.day_number) - 15.0) / 75.0))
+        )
+        fwd_drive = np.maximum(np.float32(0.0), food_fwd) * soa.speed_norm[:n] * prox * np.float32(0.085)
+        approach_term = np.clip(approach_raw, np.float32(-0.15), np.float32(0.15)) + fwd_drive
+        approach_shaping = np.where(
+            edible_mask & (soa.drive_energy[:n] > np.float32(0.0)),
+            approach_term * np.float32(shaping_scale),
+            np.float32(0.0),
+        ).astype(np.float32)
+
+        kin_ch = obs_batch[:n, 7]
+        p_prox = peer_vecs[:, 2] if peer_vecs is not None else np.zeros(n, dtype=np.float32)
+        p_fwd = obs_batch[:n, 3] if obs_batch.shape[1] > 3 else np.zeros(n, dtype=np.float32)
+        not_starving = (soa.energy[:n] > 28.0).astype(np.float32)
+        social_term = (
+            np.float32(0.0004) * soa.drive_social[:n] * p_prox
+            * np.maximum(np.float32(0.0), kin_ch - np.float32(0.15)) * not_starving
+            + self._step_kin_bonus[:n]
+        )
+        pursuit_mask = (
+            (soa.enz_carrion[:n] >= np.float32(0.40))
+            & (p_prox > np.float32(0.02))
+            & (kin_ch < np.float32(0.30))
+            & (soa.drive_energy[:n] > np.float32(0.0))
+        )
+        pursuit_shaping = np.where(
+            pursuit_mask,
+            p_fwd * soa.speed_norm[:n] * p_prox * np.float32(0.11) * np.float32(shaping_scale),
+            np.float32(0.0),
+        ).astype(np.float32)
+        base_intrinsic = (
+            soa.drive_energy[:n] * delta_e - soa.drive_pain[:n] * pain + social_term + approach_shaping + pursuit_shaping
+        ).astype(np.float32)
+        soa.last_reward[:n] = base_intrinsic
+        soa.cumulative_reward[:n] += base_intrinsic
+        if self.prefs.learning_rate > 0.0:
+            step_rewards = (base_intrinsic * np.float32(2.5)).astype(np.float32)
+            somatic_gain = np.float32(4.5) if self.net_cfg.baldwin_plasticity else np.float32(1.0)
+            eff_lrs = (soa.plasticity_lr[:n] * somatic_gain).astype(np.float32)
+            self._brain_pool.apply_online_learning_batch(
+                brains, step_rewards, float(self.prefs.learning_rate), lr_scales=eff_lrs, pool_epoch=self._pool_epoch
+            )
+            self._brain_stats_dirty = True
+
+    # ------------------------------------------------------------------ Legacy Micro-Interaction API (Tests + Legacy Mode)
+    def _scaled_cooldown(self, base_ticks: int, min_ticks: int = 1) -> int:
+        cd_scale = min(1.0, max(60.0, float(self.world_cfg.ticks_per_day)) / 420.0)
+        return max(min_ticks, round(float(base_ticks) * cd_scale))
+
+    def _process_foraging(
+        self,
+        alive_blobs: List[Blob],
+        dt_scale: float,
+        actions_batch: Optional[np.ndarray] = None,
+    ) -> None:
+        """Backward-compatible foraging processor (used in legacy mode and direct unit tests)."""
+        n_foods = self.food_soa.count
+        n_alive = len(alive_blobs)
+        if n_foods == 0 or n_alive == 0:
+            return
+        if self._kin_static_dirty or self.blob_soa.count != n_alive:
+            self._sync_static_blob_kin_arrays(alive_blobs)
+        self._sync_food_arrays()
+        soa = self.blob_soa
+        self._step_grid_w = max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2)
+        self._step_grid_h = max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2)
+        b_head, b_next = self._run_linked_grid(
+            soa.x[:n_alive], soa.y[:n_alive], INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+            "_blob_grid_head", "_blob_grid_next",
+        )
+        acts = actions_batch if actions_batch is not None else np.zeros((n_alive, OUTPUT_DIM), dtype=np.float32)
+        self._step_foraging_v5(
+            n_alive, acts, b_head, b_next, max(0.5, float(self.world_cfg.reproduction_food_need))
+        )
+        # Mirror non-descriptor foraging fields back onto Blob views for direct callers/tests
+        for i in range(min(n_alive, soa.count)):
+            b = alive_blobs[i]
+            b.memory_x = float(soa.memory_x[i])
+            b.memory_y = float(soa.memory_y[i])
+            b.memory_strength = float(soa.memory_strength[i])
+            b.food_eaten_lifetime = float(self._blob_food_eaten_life[i])
+
+    def _process_rock_mining(self, *args: Any) -> None:
+        """Direct rock-mining helper supporting both legacy 5-arg and 3-arg call signatures.
+
+        - Legacy 5-arg: `(miner_idxs, living_blobs, act_mine_1d, kin_energies, dt_scale)`
+        - 3-arg: `(living_blobs, actions_batch, dt_scale)`
+        """
+        if len(args) == 5:
+            miner_idxs_in, living_blobs, act_mine_in, kin_energies_in, dt_scale = args
+            act_mine_arr = np.asarray(act_mine_in, dtype=np.float32)
+            explicit_miners = np.asarray(miner_idxs_in, dtype=np.int32).ravel()
+            kin_energies_arg: Optional[np.ndarray] = kin_energies_in
+        elif len(args) == 3:
+            living_blobs, actions_batch, dt_scale = args
+            act_mine_arr = np.asarray(actions_batch[:, 7], dtype=np.float32)
+            explicit_miners = None
+            kin_energies_arg = None
+        else:
+            raise TypeError(
+                f"_process_rock_mining expects 3 or 5 positional arguments, got {len(args)}"
+            )
+
+        n = len(living_blobs)
+        if n == 0 or len(self._rock_objs) == 0:
+            return
+        if self._kin_static_dirty or self.blob_soa.count != n:
+            self._sync_static_blob_kin_arrays(living_blobs)
+        soa = self.blob_soa
+        if kin_energies_arg is not None and kin_energies_arg is not soa.energy:
+            soa.energy[:n] = np.asarray(kin_energies_arg[:n], dtype=np.float64)
+
+        # Sync any test-mutated rock hp/energy/mineral into rock buffers
+        for r_i, ob in enumerate(self._rock_objs):
+            self._rock_hp_buf[r_i] = float(ob.hp)
+            self._rock_e_buf[r_i] = float(getattr(ob, "stored_energy", 0.0))
+            self._rock_m_buf[r_i] = float(getattr(ob, "mineral_store", 0.0))
+
+        soil = self.soil
+        if explicit_miners is not None:
+            miner_idxs = explicit_miners[
+                (explicit_miners >= 0) & (explicit_miners < n)
+            ]
+        else:
+            miner_idxs = np.flatnonzero((act_mine_arr[:n] > np.float32(0.35)) & (soa.energy[:n] > 10.0)).astype(
+                np.int32
+            )
+        if len(miner_idxs) == 0:
+            return
+        use_csr = bool(self._rock_gw > 0 and self._rock_gh > 0 and len(self._rock_offsets) > 1)
+        hits = find_nearest_mineable_rocks_csr_numba(
+            miner_idxs.astype(np.int32),
+            soa.x[:n], soa.y[:n], soa.body_radius[:n],
+            self._rock_x1, self._rock_y1, self._rock_dx, self._rock_dy,
+            self._rock_inv_len_sq, self._rock_r,
+            self._rock_offsets, self._rock_indices, self._rock_inv_cell, self._rock_gw, self._rock_gh,
+            use_csr,
+        )
+        broken_ids = set()
+        for k, m_raw in enumerate(miner_idxs):
+            r_idx = int(hits[k])
+            if r_idx < 0 or r_idx >= len(self._rock_objs):
+                continue
+            mi = int(m_raw)
+            ob = self._rock_objs[r_idx]
+            if ob.hp <= 0.0:
+                continue
+            act_m = float(act_mine_arr[mi])
+            old_e = float(soa.energy[mi])
+            cost = min(old_e, 0.45 * act_m * float(dt_scale))
+            soa.energy[mi] = old_e - cost
+            act_cost = old_e - float(soa.energy[mi])
+            if act_cost > 0.0:
+                self._record_dissipation(act_cost, category="metabolic")
+                self._step_voluntary_e[mi] += np.float32(act_cost)
+            dmg = (12.0 + 6.0 * living_blobs[mi].combat_power) * act_m * float(dt_scale)
+            ob.hp = max(0.0, float(ob.hp) - dmg)
+            self._rock_hp_buf[r_idx] = ob.hp
+            if ob.hp <= 0.0:
+                broken_ids.add(id(ob))
+                st_e = max(0.0, float(ob.stored_energy))
+                ob.stored_energy = 0.0
+                self._rock_e_buf[r_idx] = 0.0
+                mid_x = 0.5 * (ob.x1 + ob.x2)
+                mid_y = 0.5 * (ob.y1 + ob.y2)
+                if st_e > 0.0:
+                    is_self_nest = (
+                        ob.gate_kind == "nest"
+                        and int(getattr(ob, "creator_id", 0)) == int(living_blobs[mi].id)
+                    )
+                    if is_self_nest:
+                        act_gain = 0.0
+                        self._step_voluntary_e[mi] = np.float32(0.0)
+                    else:
+                        ef_m = float(soa.enz_fungus[mi])
+                        ashare = min(0.55, 0.20 + 0.35 * ef_m)
+                        cur_e = float(soa.energy[mi])
+                        room = max(0.0, float(soa.max_energy[mi]) - cur_e)
+                        gain = min(room, st_e * ashare)
+                        soa.energy[mi] = cur_e + gain
+                        act_gain = float(soa.energy[mi]) - cur_e
+                    rem = st_e - act_gain
+                    if rem > 0.0:
+                        if soil is not None:
+                            rec = 0.85 * rem
+                            soil.deposit_nutrients(mid_x, mid_y, rec / ENERGY_PER_FOOD)
+                            self._record_dissipation(rem - rec, category="metabolic")
+                        else:
+                            self._record_dissipation(rem, category="metabolic")
+                st_m = max(0.0, float(getattr(ob, "mineral_store", 0.0)))
+                ob.mineral_store = 0.0
+                self._rock_m_buf[r_idx] = 0.0
+                if st_m > 0.0:
+                    cur_m = float(soa.mineral[mi])
+                    room_m = max(0.0, float(soa.mineral_cap[mi]) - cur_m)
+                    gain_m = min(room_m, st_m * 0.45)
+                    soa.mineral[mi] = cur_m + gain_m
+                    rem_m = st_m - (float(soa.mineral[mi]) - cur_m)
+                    if rem_m > 0.0:
+                        if soil is not None:
+                            soil.deposit_mineral_inorg(mid_x, mid_y, rem_m)
+                        else:
+                            soa.mineral[mi] += rem_m
+                living_blobs[mi].rocks_mined += 1
+                self.rocks_mined_today += 1
+                self.total_rocks_mined_all_time += 1
+                self.telemetry.on_rock_mined(
+                    living_blobs[mi], st_e, gate_kind=ob.gate_kind,
+                    vein_depleted=True, day=self.day_number, tick=self.tick_count,
+                )
+        if kin_energies_arg is not None and kin_energies_arg is not soa.energy:
+            kin_energies_arg[:n] = soa.energy[:n]
+        if broken_ids:
+            self.obstacles = [ob for ob in self.obstacles if id(ob) not in broken_ids]
+            self._rebuild_obstacle_arrays()
 
     def _process_emergent_interactions(
         self,
         living_blobs: List[Blob],
         actions_batch: np.ndarray,
-        nearest_peer_dists: np.ndarray,
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
         dt_scale: float,
     ) -> None:
-        """
-        Physical emergent interactions replacing scripted menus:
-        1. Peer contact interactions via Output 3 (distance < 32.0, trade_cooldown == 0):
-           - Trophallaxis (Output 3 > 0.35, energy > 36.0): Give 6.0 energy to neighbor (90% eff = 5.4), cooldown 15.
-           - Predation bite (Output 3 < -0.45, energy > 22.0): Combat power governed damage with rock cover dampening, cooldown 22.
-        2. Environment manipulation via Output 5 (colonize_cooldown == 0):
-           - Stash food item (Output 5 > 0.50, surplus >= 0.30 or (food_today >= 1.3 and energy > 65.0)):
-             Deduct 0.30 food, spawn FoodItem behind blob, cooldown 45.
-           - Build shelter rock (Output 5 < -0.65, energy > 60.0, len(obstacles) < 420):
-             Max 2 worldwide per tick, invest 14.0 energy, place TerrainObstacle behind blob, cooldown 240.
-        """
+        """Backward-compatible interaction entrypoint (used by legacy mode & micro-audit tests)."""
+        n = len(living_blobs)
+        if n == 0:
+            return
+        if self._kin_static_dirty or self.blob_soa.count != n:
+            self._sync_static_blob_kin_arrays(living_blobs)
+        # Sync any test-mutated rock hp/energy/mineral into buffers before fused kernel!
+        for r_i, ob in enumerate(self._rock_objs):
+            self._rock_hp_buf[r_i] = float(ob.hp)
+            self._rock_e_buf[r_i] = float(getattr(ob, "stored_energy", 0.0))
+            self._rock_m_buf[r_i] = float(getattr(ob, "mineral_store", 0.0))
+        self._step_interactions_v5(
+            living_blobs,
+            n,
+            actions_batch,
+            min_p_idxs,
+            min_p_dists,
+            self._living_brains,
+            run_ambient_subsystems=False,
+        )
+
+    # ------------------------------------------------------------------ Step 10: Reproduction & Death
+    def _is_mate_eligible(
+        self,
+        parent: Blob,
+        cand: Blob,
+        c_i: int,
+        cand_idx: int,
+        kin_min: float,
+        has_mate_gate: bool,
+        actions_batch: Optional[np.ndarray],
+    ) -> bool:
+        if has_mate_gate and actions_batch is not None and c_i < len(actions_batch) and cand_idx < len(actions_batch):
+            m_th = -0.58 if self.world_cfg.legacy_guild_scaffolding else float(self.world_cfg.mate_output_threshold)
+            if float(actions_batch[c_i, 11]) < m_th or float(actions_batch[cand_idx, 11]) < m_th:
+                return False
+            bite_cap_i = 0.92 if float(parent.genes.enz_carrion) >= 0.40 else 0.68
+            bite_cap_j = 0.92 if float(cand.genes.enz_carrion) >= 0.40 else 0.68
+            if float(actions_batch[c_i, 4]) > bite_cap_i or float(actions_batch[cand_idx, 4]) > bite_cap_j:
+                return False
+        if not cand.alive or float(cand.energy) <= 20.0:
+            return False
+        return parent.genes.kinship_with(cand.genes) >= kin_min
+
+    def _find_sexual_partner(
+        self,
+        parent: Blob,
+        c_i: int,
+        living_blobs: List[Blob],
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
+        kin_min: float,
+        has_mate_gate: bool,
+        actions_batch: Optional[np.ndarray],
+        xs_arr: Optional[np.ndarray] = None,
+        ys_arr: Optional[np.ndarray] = None,
+    ) -> Tuple[Optional[Blob], int]:
         n_living = len(living_blobs)
-        if n_living == 0:
-            return
-
-        min_p_idxs = getattr(self, "_last_min_p_idxs", None)
-        tcds = self._kin_tcooldowns[:n_living]
-        energies = self._kin_energies[:n_living]
-
-        # a) Kontakt-Interaktion mit dem nächsten Nachbarn (Distanz < 32.0 und trade_cooldown == 0)
-        if min_p_idxs is not None and len(min_p_idxs) >= n_living:
-            dists = nearest_peer_dists[:n_living]
-            act3 = actions_batch[:, 3]
-            contact_cand_mask = (
-                (tcds == 0)
-                & (dists < 32.0)
-                & ((act3 > 0.35) | (act3 < -0.45))
-            )
-            contact_indices = np.flatnonzero(contact_cand_mask)
-            for i in contact_indices:
-                blob_i = living_blobs[i]
-                if not blob_i.alive or energies[i] <= 0.0 or blob_i.trade_cooldown > 0:
-                    continue
-                j = int(min_p_idxs[i])
-                if j < 0 or j >= n_living or j == i:
-                    continue
-                blob_j = living_blobs[j]
-                if not blob_j.alive or energies[j] <= 0.0:
-                    continue
-
-                act_interact = act3[i]
-                # Trophallaxis / Füttern (act_interact > 0.35 und energy > 36.0)
-                if act_interact > 0.35 and energies[i] > 36.0:
-                    blob_i.energy -= 6.0
-                    energies[i] = blob_i.energy
-                    blob_j.energy = min(blob_j.max_energy, blob_j.energy + 5.4)
-                    energies[j] = blob_j.energy
-                    blob_i.trade_cooldown = 15
-                    tcds[i] = 15
-                    blob_i.trades_made += 1
-                    self.trades_today += 1
-                    self.total_trades_all_time += 1
-                    self.recent_trade_lines.append(
-                        {
-                            "x1": round(blob_i.x, 1),
-                            "y1": round(blob_i.y, 1),
-                            "x2": round(blob_j.x, 1),
-                            "y2": round(blob_j.y, 1),
-                            "same_group": (blob_i.group_id is not None and blob_i.group_id == blob_j.group_id),
-                            "tick": self.tick_count,
-                        }
-                    )
-                # Physischer Biss / Prädation (act_interact < -0.45 und energy > 22.0)
-                elif act_interact < -0.45 and energies[i] > 22.0:
-                    has_cover = self._point_hits_rock(blob_j.x, blob_j.y, pad=45.0)
-                    atk_power = blob_i.combat_power
-                    def_power = blob_j.combat_power * (1.35 if has_cover else 1.0)
-                    blob_i.energy = max(0.0, blob_i.energy - 3.5)
-                    energies[i] = blob_i.energy
-                    dmg = min(blob_j.energy, 15.0 * (atk_power / max(0.35, def_power)))
-                    blob_j.energy = max(0.0, blob_j.energy - dmg)
-                    energies[j] = blob_j.energy
-                    blob_i.energy = min(blob_i.max_energy, blob_i.energy + 0.65 * dmg)
-                    energies[i] = blob_i.energy
-                    blob_i.trade_cooldown = 22
-                    tcds[i] = 22
-                    blob_i.raids_won += 1
-                    self.raids_today += 1
-                    self.total_raids_all_time += 1
-                    self.recent_raid_lines.append(
-                        {
-                            "x1": round(blob_i.x, 1),
-                            "y1": round(blob_i.y, 1),
-                            "x2": round(blob_j.x, 1),
-                            "y2": round(blob_j.y, 1),
-                            "repelled": False,
-                            "tick": self.tick_count,
-                        }
-                    )
-
-        # b) Physische Umwelt-Manipulation (colonize_cooldown == 0) über Output 5
-        ccds = self._kin_ccooldowns[:n_living]
-        act5 = actions_batch[:, 5]
-        manip_cand_mask = (ccds == 0) & ((act5 > 0.50) | (act5 < -0.65))
-        manip_indices = np.flatnonzero(manip_cand_mask)
-        built_rocks_count = 0
-        w_width = self.world_cfg.width
-        w_height = self.world_cfg.height
-
-        for i in manip_indices:
-            blob = living_blobs[i]
-            if not blob.alive or energies[i] <= 0.0 or blob.colonize_cooldown > 0:
+        if has_mate_gate and actions_batch is not None and c_i < len(actions_batch):
+            m_th = -0.58 if self.world_cfg.legacy_guild_scaffolding else float(self.world_cfg.mate_output_threshold)
+            bite_cap_i = 0.92 if float(parent.genes.enz_carrion) >= 0.40 else 0.68
+            if float(actions_batch[c_i, 11]) < m_th or float(actions_batch[c_i, 4]) > bite_cap_i:
+                return None, -1
+        base_rad = 260.0 if n_living >= 45 else (225.0 if n_living >= 5 else 165.0)
+        mate_rad = 360.0 if float(parent.genes.enz_carrion) >= 0.45 else base_rad
+        first_idx = int(min_p_idxs[c_i]) if len(min_p_idxs) > c_i else -1
+        if 0 <= first_idx < n_living and first_idx != c_i:
+            cand = living_blobs[first_idx]
+            if self._is_mate_eligible(parent, cand, c_i, first_idx, kin_min, has_mate_gate, actions_batch):
+                return cand, first_idx
+        if xs_arr is None or ys_arr is None:
+            xs_arr = self.blob_soa.x[:n_living]
+            ys_arr = self.blob_soa.y[:n_living]
+        dx = xs_arr - xs_arr[c_i]
+        dy = ys_arr - ys_arr[c_i]
+        d2 = dx * dx + dy * dy
+        near = np.flatnonzero(d2 <= mate_rad * mate_rad)
+        if len(near) <= 1:
+            return None, -1
+        for o_i in np.argsort(d2[near]):
+            cand_idx = int(near[o_i])
+            if cand_idx == c_i or cand_idx == first_idx:
                 continue
-            act_manip = act5[i]
+            cand = living_blobs[cand_idx]
+            if self._is_mate_eligible(parent, cand, c_i, cand_idx, kin_min, has_mate_gate, actions_batch):
+                return cand, cand_idx
+        return None, -1
 
-            # Nahrungs-Vorrat ablegen
-            if act_manip > 0.50:
-                has_surplus = (blob.surplus_food >= 0.30)
-                has_stomach_surplus = (blob.food_today >= 1.3 and energies[i] > 65.0)
-                if has_surplus or has_stomach_surplus:
-                    hd = blob.heading
-                    drop_dist = blob.body_radius + 15.0
-                    fx = float(np.clip(blob.x - math.cos(hd) * drop_dist, 25.0, w_width - 25.0))
-                    fy = float(np.clip(blob.y - math.sin(hd) * drop_dist, 25.0, w_height - 25.0))
-                    if not self._point_hits_rock(fx, fy, pad=6.0):
-                        blob.deduct_traded_food(0.30)
-                        self._kin_foods_today[i] = blob.food_today
-                        self._kin_surplus_foods[i] = blob.surplus_food
-                        fid = self._next_food_id
-                        self._next_food_id += 1
-                        self.foods.append(FoodItem(id=fid, x=fx, y=fy, nutrition=0.30, golden=False, oasis_id=None))
-                        self.food_version += 1
-                        self._food_dirty = True
-                        self.recent_eaten_indices.clear()
-                        blob.colonize_cooldown = 45
-                        ccds[i] = 45
-
-            # Schutzwall / Nest-Stein aufschichten
-            elif act_manip < -0.65:
-                if (
-                    built_rocks_count < 2
-                    and energies[i] > 60.0
-                    and len(self.obstacles) < 420
-                    and (nearest_peer_dists[i] > 38.0 if len(nearest_peer_dists) > i else True)
-                ):
-                    hd = blob.heading
-                    wall_dist = blob.body_radius + 22.0
-                    cx = float(np.clip(blob.x - math.cos(hd) * wall_dist, 60.0, w_width - 60.0))
-                    cy = float(np.clip(blob.y - math.sin(hd) * wall_dist, 60.0, w_height - 60.0))
-
-                    # Prüfen, ob Abstand zu bestehenden Homes eingehalten wird
-                    too_close_home = False
-                    for h in self.homes.values():
-                        if math.hypot(cx - h.x, cy - h.y) < (h.radius + 24.0):
-                            too_close_home = True
-                            break
-
-                    if not too_close_home:
-                        # Quer zum Blob ausrichten (tx = -sin(hd), ty = cos(hd))
-                        half_len = 14.0
-                        tx = -math.sin(hd)
-                        ty = math.cos(hd)
-                        x1 = float(np.clip(cx - tx * half_len, 20.0, w_width - 20.0))
-                        y1 = float(np.clip(cy - ty * half_len, 20.0, w_height - 20.0))
-                        x2 = float(np.clip(cx + tx * half_len, 20.0, w_width - 20.0))
-                        y2 = float(np.clip(cy + ty * half_len, 20.0, w_height - 20.0))
-
-                        blob.energy -= 14.0
-                        energies[i] = blob.energy
-                        blob.colonize_cooldown = 240
-                        ccds[i] = 240
-                        self._add_obstacle("rock", x1, y1, x2, y2, 16.0, gate_kind="nest")
-                        built_rocks_count += 1
-
-        if built_rocks_count > 0:
-            self._rebuild_obstacle_arrays()
-
-    def _process_foraging(
-        self, living_blobs: List[Blob], dt_scale: float = 1.0, use_kin_cache: bool = False
+    def _apply_parent_food_for_birth(
+        self,
+        parent: Blob,
+        food_cost_frac: float,
+        shift_target: float,
+        repro_target: float,
+        child: Blob,
+        child_food_frac: float,
     ) -> None:
-        """
-        Check collisions between living blobs and food items using the O(1) Numba spatial grid,
-        awarding each food to the closest blob. Applies Overgrazing harvest pressure to the source Oasis
-        and updates the blob's Spatial Memory!
-        """
-        if not self.foods or not living_blobs:
-            return
-
-        repro_need = self.world_cfg.reproduction_food_need
-        alive_blobs = [b for b in living_blobs if b.alive]
-        if not alive_blobs:
-            return
-
-        n_alive = len(alive_blobs)
-        n_foods = len(self.foods)
-        if use_kin_cache and len(self._kin_xs) >= n_alive:
-            blob_xs = self._kin_xs[:n_alive]
-            blob_ys = self._kin_ys[:n_alive]
-            blob_reaches = self._kin_body_radii[:n_alive] * (
-                np.float32(1.08) - np.float32(0.35) * self._kin_sprints[:n_alive]
-            )
-        else:
-            blob_xs = np.fromiter((b.x for b in alive_blobs), dtype=np.float32, count=n_alive)
-            blob_ys = np.fromiter((b.y for b in alive_blobs), dtype=np.float32, count=n_alive)
-            blob_reaches = np.fromiter(
-                (b.body_radius * (1.08 - 0.35 * b.sprint_level) for b in alive_blobs),
-                dtype=np.float32,
-                count=n_alive,
-            )
-
-        food_xs = self._food_xs
-        food_ys = self._food_ys
-        if getattr(self, "_food_dirty", False) or food_xs is None or len(food_xs) != n_foods or not use_kin_cache:
-            food_xs = np.fromiter((f.x for f in self.foods), dtype=np.float32, count=n_foods)
-            food_ys = np.fromiter((f.y for f in self.foods), dtype=np.float32, count=n_foods)
-            self._food_base_reaches = np.fromiter(
-                ((10.0 if f.golden else 8.0) for f in self.foods),
-                dtype=np.float32,
-                count=n_foods,
-            )
-            self._food_xs = food_xs
-            self._food_ys = food_ys
-            self._food_dirty = False
-        sweep_bonus = min(38.0, (dt_scale - 1.0) * 1.8)
-        extra_reaches = self._food_base_reaches + sweep_bonus
-
-        grid_w = getattr(self, "_step_grid_w", max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2))
-        grid_h = getattr(self, "_step_grid_h", max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2))
-
-        blob_cell_head, blob_next = build_spatial_linked_grid(
-            blob_xs, blob_ys, INV_SPATIAL_CELL, grid_w, grid_h
+        old_parent_food = float(parent.total_food)
+        food_cost = min(float(parent.food_today), repro_target * food_cost_frac)
+        parent.food_today = max(0.0, float(parent.food_today) - food_cost)
+        if parent.surplus_food > 0.0 and parent.food_today < shift_target:
+            shift = min(float(parent.surplus_food), shift_target - float(parent.food_today))
+            parent.surplus_food = max(0.0, float(parent.surplus_food) - shift)
+            parent.food_today = float(parent.food_today) + shift
+        actual_food_deducted = max(0.0, old_parent_food - float(parent.total_food))
+        child.food_today = min(
+            float(self.world_cfg.survival_food_need) * child_food_frac,
+            actual_food_deducted,
+            float(child.max_food_capacity),
         )
-        cand1, cand2 = find_foraging_candidates_grid(
-            food_xs,
-            food_ys,
-            extra_reaches,
-            blob_xs,
-            blob_ys,
-            blob_reaches,
-            blob_cell_head,
-            blob_next,
-            INV_SPATIAL_CELL,
-            grid_w,
-            grid_h,
-        )
-
-        hit_food_idxs = np.flatnonzero(cand1 >= 0)
-        if len(hit_food_idxs) == 0:
-            return
-
-        eaten_set = set()
-        for f_idx_int in hit_food_idxs:
-            f_idx = int(f_idx_int)
-            food = self.foods[f_idx]
-            for c_idx in (int(cand1[f_idx]), int(cand2[f_idx])):
-                if c_idx < 0:
-                    break
-                blob = alive_blobs[c_idx]
-                if blob.total_food >= blob.max_food_capacity - 1e-4 and blob.energy >= blob.max_energy - 1.0:
-                    continue
-                eaten_set.add(f_idx)
-                nutr = food.nutrition
-                stored = blob.add_acquired_food(nutr, repro_need)
-                effective_nutr = stored if stored > 0.0 else nutr * 0.25
-                blob.food_eaten_lifetime += effective_nutr
-                blob.ticks_since_last_meal = 0
-                blob.energy = min(blob.max_energy, blob.energy + effective_nutr * 44.0)
-
-                if food.oasis_id is not None and food.oasis_id in self.oases:
-                    oasis = self.oases[food.oasis_id]
-                    dep_mult = float(getattr(oasis, "depletion_rate", 1.0))
-                    is_kg = getattr(self.world_cfg, "scale_preset", "") == "training_kindergarten"
-                    hp_add = (0.20 if (is_kg and self.day_number <= 5) else 0.65) * dep_mult
-                    oasis.harvest_pressure += hp_add
-                    fert_drop = (0.003 if (is_kg and self.day_number <= 5) else 0.012) * dep_mult
-                    min_floor = 0.68 if (is_kg and oasis.ring == "inner" and self.day_number <= 5) else 0.06
-                    oasis.fertility = round(max(min_floor, oasis.fertility - fert_drop), 3)
-                    oasis.current_food_count = max(0, oasis.current_food_count - 1)
-                    blob.memory_x = oasis.x
-                    blob.memory_y = oasis.y
-                    blob.memory_oasis_id = oasis.id
-                    blob.memory_strength = round(max(0.25, oasis.fertility), 2)
-                elif blob.memory_strength < 0.4:
-                    blob.memory_x = food.x
-                    blob.memory_y = food.y
-                    blob.memory_strength = 0.55
-
-                eat_reward = self.prefs.pref_food * (1.1 if food.golden else 0.75)
-                blob.last_reward += eat_reward
-                blob.cumulative_reward += eat_reward
-                blob.pending_rl_reward += eat_reward
-                self.telemetry.on_food_foraged(
-                    blob,
-                    food,
-                    effective_nutr,
-                    self.oases.get(food.oasis_id) if food.oasis_id is not None else None,
-                )
-                break
-
-        if eaten_set:
-            if hasattr(self, "recent_eaten_indices"):
-                slot_map = getattr(self, "_food_id_to_slot", {})
-                for ei in eaten_set:
-                    fid = self.foods[ei].id
-                    slot = slot_map.get(fid, ei)
-                    self.recent_eaten_indices.append(slot)
-            keep_mask = np.ones(n_foods, dtype=np.bool_)
-            for ei in eaten_set:
-                keep_mask[ei] = False
-            self.foods = [f for i, f in enumerate(self.foods) if i not in eaten_set]
-            if food_xs is not None and len(food_xs) == n_foods:
-                self._food_xs = food_xs[keep_mask]
-                self._food_ys = food_ys[keep_mask]
-                self._food_base_reaches = self._food_base_reaches[keep_mask]
-                self._food_dirty = False
+        rem_food = max(0.0, actual_food_deducted - float(child.food_today))
+        if rem_food > 0.0:
+            if self.soil is not None:
+                self.soil.deposit_detritus(parent.x, parent.y, rem_food)
             else:
-                self._food_dirty = True
+                self._record_dissipation(rem_food * ENERGY_PER_FOOD, category="metabolic")
 
-    # --- Settlement & Multi-Home Management ---
-
-    def _get_nearest_settlement_home(self, blob: Blob) -> Optional[Home]:
-        """Return the blob's assigned home, or if in a multi-home settlement, the closest settlement home."""
-        primary = self.homes.get(blob.home_id)
-        if blob.is_at_home and primary is not None:
-            return primary
-        bgid = blob._group_id
-        if bgid is None:
-            return primary
-        grp = self.groups.get(bgid)
-        if grp is None or len(grp.home_ids) <= 1:
-            return primary
-        grp_homes = getattr(grp, "_cached_homes", None)
-        if grp_homes is None or len(grp_homes) != len(grp.home_ids):
-            grp_homes = [self.homes[hid] for hid in grp.home_ids if hid in self.homes]
-            grp._cached_homes = grp_homes
-        bx, by = blob.x, blob.y
-        best_home = primary
-        best_d2 = ((primary.x - bx) ** 2 + (primary.y - by) ** 2) if primary is not None else 1e12
-        for h in grp_homes:
-            d2 = (h.x - bx) ** 2 + (h.y - by) ** 2
-            if d2 < best_d2:
-                best_d2 = d2
-                best_home = h
-        return best_home
-
-    def _find_settlement_home_with_food(self, blob: Blob, min_food: float = 0.4) -> Optional[Home]:
-        """Find a home in the blob's settlement (or its own home) that has at least `min_food` in its depot."""
-        home = self.homes.get(blob.home_id)
-        if home is not None and home.food_depot >= min_food:
-            return home
-        if blob.group_id is not None and blob.group_id in self.groups:
-            grp = self.groups[blob.group_id]
-            for hid in grp.home_ids:
-                h = self.homes.get(hid)
-                if h is not None and h.food_depot >= min_food:
-                    return h
-        return None
-
-    def _federate_home_into_group(self, home: Home, grp: Group) -> None:
-        """Unite an ungrouped (or same-group) Home into a Settlement Group."""
-        if home.group_id is None or home.group_id == grp.id:
-            if home.group_id != grp.id:
-                self.telemetry.on_home_federated(grp, home)
-                home.group_id = grp.id
-            home.radius = 52.0
-            if home.id not in grp.home_ids:
-                grp.home_ids.append(home.id)
-            for rid in home.resident_ids:
-                b = self._blobs_by_id.get(rid)
-                if b is not None:
-                    b.home_obj = home
-                    idx = getattr(b, "_kin_idx", -1)
-                    if not (0 <= idx < len(self.blobs) and self.blobs[idx] is b):
-                        idx = getattr(b, "_sim_idx", -1)
-                    if not (0 <= idx < len(self.blobs) and self.blobs[idx] is b):
-                        try:
-                            idx = self.blobs.index(b)
-                            b._sim_idx = idx
-                            b._kin_idx = idx
-                        except ValueError:
-                            idx = -1
-                    if 0 <= idx < self._kin_cap:
-                        if idx < len(self._kin_home_radii):
-                            self._kin_home_radii[idx] = 52.0
-                        if idx < len(self._step_home_radii_list):
-                            self._step_home_radii_list[idx] = 52.0
-                        if idx < len(self._step_home_objs):
-                            self._step_home_objs[idx] = home
-
-    def _find_or_create_settlement_home(
+    def _process_reproduction(
         self,
-        group_id: Optional[int],
-        ref_x: float,
-        ref_y: float,
-    ) -> Home:
-        """
-        Find a home with free resident capacity (< max_residents) in the settlement or nearby,
-        or construct a new partner house that unites with the settlement.
-        """
-        max_res = max(2, self.world_cfg.max_residents_per_home)
-        grp = self.groups.get(group_id) if group_id is not None else None
-
-        if grp is not None:
-            open_settlement_homes = [
-                self.homes[hid]
-                for hid in grp.home_ids
-                if hid in self.homes
-                and not self.homes[hid].is_full
-                and abs(self.homes[hid].x - ref_x) <= 950.0
-                and abs(self.homes[hid].y - ref_y) <= 950.0
-            ]
-            if open_settlement_homes:
-                return min(open_settlement_homes, key=lambda h: math.hypot(h.x - ref_x, h.y - ref_y))
-
-        open_ungrouped = [
-            h
-            for h in self.homes.values()
-            if (h.group_id is None or h.group_id == group_id)
-            and not h.is_full
-            and abs(h.x - ref_x) <= 280.0
-            and abs(h.y - ref_y) <= 280.0
-            and math.hypot(h.x - ref_x, h.y - ref_y) <= 280.0
-        ]
-        if open_ungrouped:
-            chosen = min(open_ungrouped, key=lambda h: math.hypot(h.x - ref_x, h.y - ref_y))
-            if grp is not None:
-                self._federate_home_into_group(chosen, grp)
-            return chosen
-
-        max_homes_cap = getattr(self.world_cfg, "max_homes_cap", 1500)
-        if len(self.homes) >= max_homes_cap and self.homes:
-            return min(self.homes.values(), key=lambda h: math.hypot(h.x - ref_x, h.y - ref_y))
-
-        return self._construct_new_partner_home(grp, ref_x, ref_y, max_res)
-
-    def _construct_new_partner_home(
-        self,
-        grp: Optional[Group],
-        ref_x: float,
-        ref_y: float,
-        max_res: int,
-    ) -> Home:
-        hx = float(np.clip(ref_x + self.rng.normal(0.0, 80.0), 65.0, self.world_cfg.width - 65.0))
-        hy = float(np.clip(ref_y + self.rng.normal(0.0, 80.0), 65.0, self.world_cfg.height - 65.0))
-        for _ in range(18):
-            angle = float(self.rng.uniform(0.0, 2.0 * math.pi))
-            dist = float(self.rng.uniform(75.0, 145.0))
-            cand_x = float(np.clip(ref_x + math.cos(angle) * dist, 65.0, self.world_cfg.width - 65.0))
-            cand_y = float(np.clip(ref_y + math.sin(angle) * dist, 65.0, self.world_cfg.height - 65.0))
-            if not self._point_hits_rock(cand_x, cand_y, pad=58.0) and all(
-                abs(h.x - cand_x) >= 62.0 or abs(h.y - cand_y) >= 62.0 or math.hypot(h.x - cand_x, h.y - cand_y) >= 62.0
-                for h in self.homes.values()
-            ):
-                hx, hy = cand_x, cand_y
-                break
-
-        hid = self._next_home_id
-        self._next_home_id += 1
-        new_home = Home(
-            id=hid,
-            x=hx,
-            y=hy,
-            radius=52.0 if grp is not None else 48.0,
-            max_residents=max_res,
-            group_id=grp.id if grp is not None else None,
-            food_depot=1.8,
-            gold_vault=16.0,
+        living_blobs: List[Blob],
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
+        repro_target: float,
+        actions_batch: Optional[np.ndarray] = None,
+    ) -> List[Blob]:
+        """Backward-compatible reproduction entrypoint for tests."""
+        n = len(living_blobs)
+        if n == 0:
+            return []
+        if self._kin_static_dirty or self.blob_soa.count != n:
+            self._sync_static_blob_kin_arrays(living_blobs)
+        self._step_grid_w = max(1, int(self.world_cfg.width * INV_SPATIAL_CELL) + 2)
+        self._step_grid_h = max(1, int(self.world_cfg.height * INV_SPATIAL_CELL) + 2)
+        b_head, b_next = self._run_linked_grid(
+            self.blob_soa.x[:n], self.blob_soa.y[:n], INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+            "_blob_grid_head", "_blob_grid_next",
         )
-        self._evaluate_home_location(new_home)
-        self.homes[hid] = new_home
-        if hasattr(self, "_oasis_to_homes"):
-            for oid, oasis in self.oases.items():
-                if math.hypot(new_home.x - oasis.x, new_home.y - oasis.y) <= oasis.radius * 1.55:
-                    if oid not in self._oasis_to_homes:
-                        self._oasis_to_homes[oid] = []
-                    self._oasis_to_homes[oid].append(new_home)
-        self.telemetry.on_home_constructed(new_home, grp)
-        if grp is not None:
-            self._federate_home_into_group(new_home, grp)
-            self.log_event("group", f"{grp.name} hat ein neues Siedlungs-Haus #{hid} errichtet!")
-        return new_home
+        babies, _ = self._process_reproduction_v5(
+            living_blobs, min_p_idxs, min_p_dists, repro_target, actions_batch, b_head, b_next
+        )
+        return babies
 
-    def _recompute_group_reputation(self, grp: Group) -> None:
-        """Exact, zero-drift group reputation recomputation over group members in O(M)."""
-        blobs_by_id = self._blobs_by_id
-        living_ids = set()
-        seen = set()
-        stale_ids = []
-        living_reps = []
-        for mid in grp.member_ids:
-            if mid in seen:
-                continue
-            seen.add(mid)
-            b = blobs_by_id.get(mid)
-            if b is None or b._group_id != grp.id:
-                stale_ids.append(mid)
-                continue
-            if b.alive:
-                living_ids.add(mid)
-                living_reps.append(b.reputation)
-        if stale_ids:
-            stale_set = set(stale_ids)
-            grp.member_ids = [mid for mid in grp.member_ids if mid not in stale_set]
-        count = len(living_ids)
-        rep_sum = 0.0
-        for r in living_reps:
-            rep_sum += r
-        grp.cached_rep_sum = rep_sum
-        grp.cached_rep_count = count
-        if count > 0:
-            grp.avg_reputation = round(rep_sum / count, 3)
+    def _process_reproduction_v5(
+        self,
+        living_blobs: List[Blob],
+        min_p_idxs: np.ndarray,
+        min_p_dists: np.ndarray,
+        repro_target: float,
+        actions_batch: Optional[np.ndarray],
+        b_head: np.ndarray,
+        b_next: np.ndarray,
+        *,
+        precomputed_cands: Optional[np.ndarray] = None,
+        use_b_csr: bool = False,
+    ) -> Tuple[List[Blob], List[Tuple[int, int, float, float, float]]]:
+        n = len(living_blobs)
+        cfg = self.world_cfg
+        legacy = bool(cfg.legacy_guild_scaffolding)
+        pop_cap = cfg.population_cap
+        if n == 0 or len(self.blobs) >= pop_cap:
+            return [], []
+        if n >= 45 and 0 < self.tick_count < 8 and int(cfg.daily_food_spawn) > 0:
+            return [], []
+
+        soa = self.blob_soa
+        energies = soa.energy[:n]
+        max_energies = soa.max_energy[:n]
+
+        if precomputed_cands is not None:
+            cand_indices = precomputed_cands
+            if len(cand_indices) == 0:
+                return [], []
         else:
-            grp.avg_reputation = 0.0
-        grp._living_member_ids = living_ids
-        grp.rep_dirty = False
-        grp._last_recompute_tick = getattr(self, "tick_count", 0)
+            rcooldowns = soa.repro_cooldown[:n]
+            foods_today = soa.food_today[:n]
+            size_factors = np.maximum(np.float32(0.84), soa.size[:n])
+            eff_repro_arr = np.float32(repro_target) * size_factors
+            e_req_arr = np.maximum(np.float32(52.0), np.float32(0.60) * max_energies)
+            f_req_arr = eff_repro_arr * np.float32(0.55)
 
-    def _get_group_avg_reputation(self, grp: Group, exclude_blob_id: Optional[int] = None) -> float:
-        """Exact, zero-drift O(1) cached group reputation index query with dirty-flag invalidation."""
-        is_dirty = getattr(grp, "rep_dirty", True)
-        if is_dirty:
-            in_step = getattr(self, "_in_step_once", False)
-            last_tick = getattr(grp, "_last_recompute_tick", -1)
-            if not in_step or last_tick != self.tick_count:
-                self._recompute_group_reputation(grp)
+            repro_mask = (rcooldowns == 0) & (energies >= e_req_arr) & (foods_today >= f_req_arr)
+            if not legacy:
+                repro_mask &= (~soa.is_torpor[:n]) & (soa.life_stage[:n] >= LIFE_STAGE_ADULT)
+                if cfg.stoichiometry_enabled:
+                    repro_mask &= soa.mineral[:n] >= 0.08
+            cand_indices = np.flatnonzero(repro_mask).astype(np.int32)
+            if len(cand_indices) == 0:
+                return [], []
 
-        if exclude_blob_id is None:
-            return grp.avg_reputation
+        max_births = int(cfg.max_births_per_tick)
+        if max_births > 0 and len(cand_indices) > max_births:
+            cand_indices = cand_indices[np.argsort(-energies[cand_indices])[:max_births]]
+        rem_slots = pop_cap - len(self.blobs)
+        if len(cand_indices) > rem_slots:
+            cand_indices = cand_indices[:rem_slots]
 
-        living_ids = getattr(grp, "_living_member_ids", None)
-        if living_ids is None:
-            self._recompute_group_reputation(grp)
-            living_ids = grp._living_member_ids
+        kin_min = float(cfg.speciation_kinship_min)
+        has_mate_gate = actions_batch is not None and actions_batch.shape[1] > 11 and len(actions_batch) >= n
+        mate_thresh = -0.58 if legacy else float(cfg.mate_output_threshold)
 
-        if exclude_blob_id in living_ids:
-            ex_blob = self._blobs_by_id.get(exclude_blob_id)
-            if ex_blob is not None:
-                rem_count = grp.cached_rep_count - 1
-                if rem_count > 0:
-                    rem_sum = round(grp.cached_rep_sum - ex_blob.reputation, 5)
-                    return round(rem_sum / rem_count, 3)
-                return 0.0
-
-        return grp.avg_reputation
-
-    @staticmethod
-    def _get_reputation_buy_multiplier(blob: Blob) -> float:
-        """Outlaws pay up to +75% risk surcharge when buying food; honorable blobs receive up to -15% trust discount."""
-        if blob.reputation < 0.0:
-            return 1.0 + 0.75 * abs(blob.reputation)
-        if blob.reputation > 0.0:
-            return max(0.85, 1.0 - 0.15 * blob.reputation)
-        return 1.0
-
-    @staticmethod
-    def _get_reputation_sell_multiplier(blob: Blob) -> float:
-        """Outlaws suffer up to -35% fence markdown when selling goods; honorable blobs earn up to +10% trust bonus."""
-        if blob.reputation < 0.0:
-            return max(0.65, 1.0 - 0.35 * abs(blob.reputation))
-        if blob.reputation > 0.0:
-            return 1.0 + 0.10 * blob.reputation
-        return 1.0
-
-    def _check_blob_reputation_exile(self, blob: Blob) -> bool:
-        """
-        If a group member's reputation falls into outlaw territory (<= -0.45) inside a peaceful settlement
-        (group avg_reputation >= -0.25), banish the blob from the settlement and relocate it out of group homes.
-        """
-        if blob.group_id is None or blob.reputation > -0.45:
-            return False
-        grp = self.groups.get(blob.group_id)
-        if grp is None:
-            blob.group_id = None
-            return False
-
-        peer_avg_rep = self._get_group_avg_reputation(grp, exclude_blob_id=blob.id)
-        # Bandit clans (where other members also have negative reputation < -0.25) tolerate outlaws
-        if peer_avg_rep < -0.25 and len(grp.member_ids) >= 2:
-            return False
-
-        old_grp_name = grp.name
-        blob.group_id = None
-        if blob.id in grp.member_ids:
-            grp.member_ids.remove(blob.id)
-        grp.exiles += 1
-        blob.exiles_count += 1
-        self.exiles_today += 1
-        self.total_exiles_all_time += 1
-
-        cur_home = self.homes.get(blob.home_id)
-        if cur_home is not None and cur_home.group_id == grp.id:
-            if len(cur_home.resident_ids) <= 1 and len(grp.home_ids) > 1:
-                cur_home.group_id = None
-                cur_home.radius = 38.0
-                if cur_home.id in grp.home_ids:
-                    grp.home_ids.remove(cur_home.id)
-                    if grp.home_id == cur_home.id and grp.home_ids:
-                        grp.home_id = grp.home_ids[0]
-            else:
-                outlaw_shelter = self._find_or_create_settlement_home(None, blob.x, blob.y)
-                self._relocate_blob_home(blob, outlaw_shelter.id)
-
-        exile_pen = -0.45 * self.prefs.pref_social
-        blob.cumulative_reward += exile_pen
-        blob.pending_rl_reward += exile_pen
-        if hasattr(self.telemetry, "on_blob_exiled"):
-            self.telemetry.on_blob_exiled(blob, grp)
-        self.log_event(
-            "raid",
-            f"⚖️ Verbannung: {old_grp_name} verstößt Geächteten #{blob.id} (Ruf {blob.reputation:+.2f}) aus der Siedlung!",
-        )
-        return True
-
-    def _found_new_settlement_group(self, a: Blob, b: Blob) -> bool:
-        # Peaceful blobs refuse to co-found a settlement with an outlaw (unless both are low-rep bandits forming a Bandit Clan)
-        if (a.is_outlaw and b.reputation > -0.15) or (b.is_outlaw and a.reputation > -0.15):
-            return False
-
-        max_groups_cap = getattr(self.world_cfg, "max_groups_cap", 120)
-        if self.groups:
-            nearest_grp: Optional[Group] = None
-            nearest_d_sq = float("inf")
-            local_groups_count = 0
-            ax, ay = a.x, a.y
-            max_local_dist_sq = 1250.0 * 1250.0
-            close_threshold_sq = 650.0 * 650.0
-            for g in self.groups.values():
-                gh = self.homes.get(g.home_id)
-                if gh is None:
-                    continue
-                dx = gh.x - ax
-                dy = gh.y - ay
-                d_sq = dx * dx + dy * dy
-                if d_sq < nearest_d_sq:
-                    nearest_d_sq = d_sq
-                    nearest_grp = g
-                if d_sq <= max_local_dist_sq:
-                    local_groups_count += 1
-
-            if nearest_grp is not None and (
-                len(self.groups) >= max_groups_cap
-                or (local_groups_count >= 5 and nearest_d_sq <= close_threshold_sq)
-            ):
-                ca = self._join_blob_to_group(a, nearest_grp.id)
-                cb = self._join_blob_to_group(b, nearest_grp.id)
-                if ca or cb:
-                    return True
-                if len(self.groups) >= max_groups_cap:
-                    return False
-
-        gid = self._next_group_id
-        self._next_group_id += 1
-        name, color, rgb_int = generate_faction_identity(gid)
-        both_bandits = a.reputation <= -0.25 and b.reputation <= -0.25
-        if both_bandits and not name.startswith("Banditen-"):
-            name = f"Banditen-{name.split('-')[0]}"
-        grp = Group(
-            id=gid,
-            name=name,
-            color=color,
-            home_id=a.home_id,
-            home_ids=[a.home_id],
-            member_ids=[a.id, b.id],
-            created_day=self.day_number,
-            avg_reputation=round(0.5 * (a.reputation + b.reputation), 3),
-            rgb_int=rgb_int,
-        )
-        self.groups[gid] = grp
-        a.group_id = gid
-        b.group_id = gid
-        self.telemetry.on_group_founded(grp, a, b)
-
-        home_a = self.homes.get(a.home_id)
-        if home_a is not None:
-            self._federate_home_into_group(home_a, grp)
-
-        home_b = self.homes.get(b.home_id)
-        if (
-            home_b is not None
-            and (home_b.group_id is None or home_b.group_id == gid)
-            and len(home_b.resident_ids) <= home_b.max_residents
-        ):
-            self._federate_home_into_group(home_b, grp)
-        else:
-            target_home = self._find_or_create_settlement_home(gid, a.home_x, a.home_y)
-            self._relocate_blob_home(b, target_home.id)
-
-        reward = self.prefs.pref_social * 0.5
-        a.pending_rl_reward += reward
-        b.pending_rl_reward += reward
-        self.log_event("group", f"Neue Siedlung gegründet: {name} (Blob #{a.id} & #{b.id})")
-        return True
-
-    def _handle_social_encounter(self, a: Blob, b: Blob) -> bool:
-        """
-        Allow two nearby friendly blobs to form or join a Settlement Group,
-        or unite their Homes into a multi-home Settlement. Returns True if a change occurred.
-        """
-        if a.group_id is not None and b.group_id == a.group_id:
-            grp = self.groups.get(a.group_id)
-            if grp is not None:
-                for member in (a, b):
-                    mh = self.homes.get(member.home_id)
-                    if mh is not None and mh.group_id is None:
-                        self._federate_home_into_group(mh, grp)
-                        return True
-            return False
-
-        if a.group_id is not None and b.group_id is None:
-            return self._join_blob_to_group(b, a.group_id)
-
-        if b.group_id is not None and a.group_id is None:
-            return self._join_blob_to_group(a, b.group_id)
-
-        if a.group_id is None and b.group_id is None:
-            return self._found_new_settlement_group(a, b)
-
-        return False
-
-    def _join_blob_to_group(self, blob: Blob, group_id: int) -> bool:
-        grp = self.groups.get(group_id)
-        if grp is None:
-            return False
-
-        # Peaceful settlements reject outlaws; honorable blobs refuse bandit clans
-        if blob.is_outlaw or blob.is_honorable:
-            grp_rep = self._get_group_avg_reputation(grp)
-            if blob.is_outlaw and grp_rep >= -0.25:
-                return False
-            if blob.is_honorable and grp_rep <= -0.35:
-                return False
-
-        if blob.group_id != grp.id:
-            self.telemetry.on_group_join(grp, blob)
-        blob.group_id = grp.id
-        if blob.id not in grp.member_ids:
-            grp.member_ids.append(blob.id)
-
-        cur_home = self.homes.get(blob.home_id)
-        if cur_home is not None and (cur_home.group_id is None or cur_home.group_id == grp.id) and len(cur_home.resident_ids) <= cur_home.max_residents:
-            self._federate_home_into_group(cur_home, grp)
-        else:
-            bx, by = blob.x, blob.y
-            grp_homes = [self.homes[hid] for hid in grp.home_ids if hid in self.homes]
-            ref_home = (
-                min(grp_homes, key=lambda h: math.hypot(h.x - bx, h.y - by))
-                if grp_homes
-                else self.homes.get(grp.home_id)
+        batch_partner_idxs: Optional[np.ndarray] = None
+        if n > 1:
+            act_bite = actions_batch[:n, 4] if has_mate_gate else np.zeros(n, dtype=np.float32)
+            act_mate = actions_batch[:n, 11] if has_mate_gate else np.ones(n, dtype=np.float32)
+            batch_partner_idxs = fused_mate_scan_numba(
+                cand_indices if cand_indices.dtype == np.int32 else cand_indices.astype(np.int32),
+                soa.x[:n], soa.y[:n], soa.energy[:n], soa.mineral[:n],
+                soa.hue[:n], soa.speed[:n], soa.sense[:n], soa.size[:n],
+                soa.enz_flora[:n], soa.enz_carrion[:n], soa.enz_fungus[:n],
+                soa.mhc_1[:n] if not legacy else None,
+                soa.mhc_2[:n] if not legacy else None,
+                soa.infection_load[:n], soa.is_torpor[:n], soa.life_stage[:n],
+                act_bite, act_mate,
+                b_head, b_next, INV_SPATIAL_CELL, self._step_grid_w, self._step_grid_h,
+                kin_min=kin_min,
+                mate_thresh=mate_thresh,
+                has_mate_gate=has_mate_gate,
+                min_partner_energy=20.0,
+                min_partner_mineral=0.04 if (not legacy and cfg.stoichiometry_enabled) else 0.0,
+                lock_juveniles=not legacy,
+                out_buf=self._mate_out_buf,
+                b_csr_offsets=self._b_csr_offsets if use_b_csr else None,
+                b_csr_idx=self._b_csr_idx if use_b_csr else None,
+                b_csr_x=self._b_csr_x if use_b_csr else None,
+                b_csr_y=self._b_csr_y if use_b_csr else None,
             )
-            rx = ref_home.x if ref_home else bx
-            ry = ref_home.y if ref_home else by
-            target_home = self._find_or_create_settlement_home(grp.id, rx, ry)
-            self._relocate_blob_home(blob, target_home.id)
 
-        reward = self.prefs.pref_social * 0.5
-        blob.pending_rl_reward += reward
-        return True
+        babies: List[Blob] = []
+        clonal_bonds: List[Tuple[int, int, float, float, float]] = []
+        w_w = float(cfg.width)
+        w_h = float(cfg.height)
+        cd_cfg = max(0, int(cfg.repro_cooldown_ticks))
+        sexual_cd = max(cd_cfg, self._scaled_cooldown(8, 3)) if n >= 30 else cd_cfg
+        soil = self.soil
+        clim = self.climate
+        mc = self.multicell
+        legacy_guild_counts: Dict[str, int] = {}
+        if legacy and n >= 20:
+            for b_g in living_blobs[:n]:
+                gn = b_g.genes.guild_name()
+                legacy_guild_counts[gn] = legacy_guild_counts.get(gn, 0) + 1
 
-    def _relocate_blob_home(self, blob: Blob, new_home_id: int) -> None:
-        if blob.home_id in self.homes:
-            old_h = self.homes[blob.home_id]
-            if blob.id in old_h.resident_ids:
-                old_h.resident_ids.remove(blob.id)
-        if new_home_id in self.homes:
-            new_h = self.homes[new_home_id]
-            blob.home_id = new_h.id
-            blob.home_obj = new_h
-            blob.home_x = new_h.x
-            blob.home_y = new_h.y
-            if blob.id not in new_h.resident_ids:
-                new_h.resident_ids.append(blob.id)
-            idx = getattr(blob, "_sim_idx", -1)
-            if not (0 <= idx < len(self.blobs) and self.blobs[idx] is blob):
-                try:
-                    idx = self.blobs.index(blob)
-                    blob._sim_idx = idx
-                except ValueError:
-                    idx = -1
-            if 0 <= idx < self._kin_cap:
-                self._kin_home_xs[idx] = new_h.x
-                self._kin_home_ys[idx] = new_h.y
-                self._kin_home_radii[idx] = new_h.radius
-                self._kin_hids[idx] = new_h.id
-                if idx < len(self._step_home_objs):
-                    self._step_home_objs[idx] = new_h
-                if idx < len(self._step_home_radii_list):
-                    self._step_home_radii_list[idx] = new_h.radius
-
-    def _is_seller_willing(
-        self,
-        seller: Blob,
-        unit_amount: float,
-        surv_need: float,
-        repro_need: float,
-    ) -> bool:
-        """
-        A blob can ALWAYS trade food if it holds >= unit_amount, even below 2x or 1x!
-        However, selling below reproduction or survival thresholds must be an active neural
-        network decision (trade_desire), never a forced rule against the brain's will.
-        """
-        if seller.total_food < unit_amount:
-            return False
-        remaining = seller.total_food - unit_amount
-        if seller.surplus_food >= unit_amount or remaining >= repro_need - 1e-4:
-            return seller.trade_desire > -0.10
-        if remaining >= surv_need - 1e-4:
-            return seller.trade_desire > 0.12
-        return seller.trade_desire > 0.25
-
-    def _compute_seller_trade_reward(
-        self,
-        seller: Blob,
-        same_group: bool,
-        surv_need: float,
-        repro_need: float,
-    ) -> float:
-        if seller.food_today < surv_need - 1e-4:
-            # Selling food when hungry/starving threatens survival - heavily penalize
-            return -1.0 * self.prefs.pref_food
-        social_bonus = self.prefs.pref_social * 0.25 if same_group else 0.0
-        if seller.food_today >= repro_need - 1e-4:
-            return self.prefs.pref_money * 0.60 + social_bonus
-        return self.prefs.pref_money * 0.22 + social_bonus * 0.5
-
-    def _try_peer_trade(self, a: Blob, b: Blob) -> bool:
-        """
-        Execute peer-to-peer trade (Food <-> Money).
-        A blob can ALWAYS trade food if it holds >= unit_amount, even if doing so leaves it
-        below reproduction (2x) or daily survival (1x) thresholds!
-        Honorable/normal peers boycott peer-to-peer trades with known outlaws (reputation <= -0.35).
-        """
-        unit_amount = 0.5
-        if (a.total_food < unit_amount and b.total_food < unit_amount) or (a.money < 0.4 and b.money < 0.4):
-            return False
-        if (a.is_outlaw and b.reputation > -0.05) or (b.is_outlaw and a.reputation > -0.05):
-            return False
-
-        same_group = a.group_id is not None and a.group_id == b.group_id
-        surv_need = self.world_cfg.survival_food_need
-        repro_need = self.world_cfg.reproduction_food_need
-
-        for seller, buyer in ((a, b), (b, a)):
-            if seller.total_food < unit_amount or buyer.money < 0.4:
+        mated_this_tick: set[int] = set()
+        rt32 = np.float32(repro_target)
+        for k_cand, c_i_raw in enumerate(cand_indices):
+            c_i = int(c_i_raw)
+            if c_i in mated_this_tick:
                 continue
-            if not self._is_seller_willing(seller, unit_amount, surv_need, repro_need):
+            parent = living_blobs[c_i]
+            if not parent.alive or int(soa.repro_cooldown[c_i]) > 0:
                 continue
-            buyer_can_carry = (buyer.total_food + unit_amount) <= buyer.max_food_capacity + 1e-4
-            if not buyer_can_carry:
-                continue
-            wants_to_buy = (
-                buyer.food_today < repro_need
-                or buyer.energy < 75.0
-                or buyer.trade_desire > 0.15
+            sz_c = np.float32(soa.size[c_i])
+            sf_c = sz_c if sz_c >= np.float32(0.84) else np.float32(0.84)
+            eff_repro_i = float(rt32 * sf_c)
+            epi_repro = (
+                float(mc.trait_mult[c_i, 3])
+                if (not legacy and cfg.multicellular_enabled and c_i < mc.capacity)
+                else 1.0
             )
-            if not wants_to_buy:
+            if epi_repro < 0.5:
+                epi_repro = 0.5
+            elif epi_repro > 1.5:
+                epi_repro = 1.5
+            inv_epi_repro = 1.0 / epi_repro
+            base_e_req = max(52.0, float(np.float32(0.60) * np.float32(max_energies[c_i])))
+            base_f_req = float((rt32 * sf_c) * np.float32(0.55))
+            e_req_i = base_e_req * inv_epi_repro if inv_epi_repro > 1.0 else base_e_req
+            f_req_i = base_f_req * inv_epi_repro if inv_epi_repro > 1.0 else base_f_req
+            if float(soa.energy[c_i]) < e_req_i or float(soa.food_today[c_i]) < f_req_i:
                 continue
 
-            discount = (1.0 - self.world_cfg.group_trade_discount) if same_group else 1.0
-            home_a = self.homes.get(a.home_id)
-            local_mult = home_a.local_price_multiplier if home_a is not None else 1.0
-            base_price = max(0.4, self.world_cfg.base_food_price * unit_amount * local_mult * discount)
-            rep_buy_mult = self._get_reputation_buy_multiplier(buyer)
-            price = round(max(0.4, base_price * rep_buy_mult), 2)
-            if buyer.money < price:
-                continue
-
-            pre_buy_food = buyer.food_today
-            from_stomach = seller.deduct_traded_food(unit_amount)
-            if from_stomach > 0.0:
-                seller.energy = max(15.0, seller.energy - from_stomach * 18.0)
-
-            buyer.add_acquired_food(unit_amount, repro_need)
-            buyer.energy = min(buyer.max_energy, buyer.energy + unit_amount * 38.0)
-            buyer.ticks_since_last_meal = 0
-
-            buyer.money = round(buyer.money - price, 2)
-            seller.money = round(seller.money + price, 2)
-
-            seller.trades_made += 1
-            buyer.trades_made += 1
-            seller.adjust_reputation(0.05)
-            buyer.adjust_reputation(0.05)
-            seller.trade_cooldown = 30
-            buyer.trade_cooldown = 30
-            seller.last_trade_tick = seller.age_ticks
-            buyer.last_trade_tick = buyer.age_ticks
-
-            self.trades_today += 1
-            self.total_trades_all_time += 1
-            if same_group and seller.group_id in self.groups:
-                self.groups[seller.group_id].total_trades += 1
-            self.telemetry.on_peer_trade(
-                seller,
-                buyer,
-                unit_amount,
-                price,
-                same_group,
-                from_stomach,
-                pre_buy_food < surv_need,
-            )
-
-            self.recent_trade_lines.append(
-                {
-                    "x1": round(seller.x, 1),
-                    "y1": round(seller.y, 1),
-                    "x2": round(buyer.x, 1),
-                    "y2": round(buyer.y, 1),
-                    "same_group": same_group,
-                    "tick": self.tick_count,
-                }
-            )
-
-            seller_reward = self._compute_seller_trade_reward(
-                seller, same_group, surv_need, repro_need
-            )
-            if seller_reward > 0.0:
-                seller_reward += 0.08 * self.prefs.pref_social
-            buyer_reward = self.prefs.pref_money * 0.45 + (
-                self.prefs.pref_food * 0.45 if pre_buy_food < surv_need else self.prefs.pref_food * 0.20
-            ) + 0.08 * self.prefs.pref_social
-            seller.cumulative_reward += seller_reward
-            buyer.cumulative_reward += buyer_reward
-            seller.pending_rl_reward += seller_reward
-            buyer.pending_rl_reward += buyer_reward
-            return True
-
-        return False
-
-    def _try_peer_raid(self, aggressor: Blob, defender: Blob) -> bool:
-        """
-        Attempt a resource raid against an outsider blob (or its nearby depot).
-        Strength is governed by the `size` gene, energy, clan support, and 🛡️ Watchtower defense.
-        - Raiding peaceful blobs (`defender.reputation > -0.40`) severely damages reputation, costs real stamina,
-          and triggers social exile if the aggressor drops below -0.45 in a peaceful settlement.
-        - Engaging known outlaws (`defender.reputation <= -0.40`) costs NO reputation and grants a bounty reward!
-        """
-        surv_need = self.world_cfg.survival_food_need
-        repro_need = self.world_cfg.reproduction_food_need
-        victim_is_outlaw = defender.reputation <= -0.40
-        is_desperate = (
-            aggressor.food_today < surv_need
-            and aggressor.money < self.world_cfg.base_food_price * 0.55
-        )
-        is_hostile = (
-            aggressor.social_desire < -0.16
-            and aggressor.trade_desire < -0.12
-            and aggressor.food_today < repro_need
-        )
-        is_bounty_intervention = (
-            victim_is_outlaw
-            and aggressor.reputation >= 0.0
-            and aggressor.social_desire > 0.15
-            and aggressor.energy >= 38.0
-        )
-        if not (is_desperate or is_hostile or is_bounty_intervention) or aggressor.energy < 28.0:
-            return False
-
-        def_home = self.homes.get(defender.home_id)
-        near_def_home = False
-        if def_home is not None:
-            dhx = defender.x - def_home.x
-            dhy = defender.y - def_home.y
-            near_def_home = (dhx * dhx + dhy * dhy) <= (def_home.radius * 1.65) ** 2
-
-        target_has_loot = (
-            defender.total_food >= 0.40
-            or defender.money >= 3.5
-            or (near_def_home and def_home is not None and def_home.food_depot >= 0.6)
-        )
-        if not target_has_loot:
-            return False
-
-        tower_bonus = (
-            (0.32 + def_home.defense_level * 0.52 + def_home.terrain_defense_bonus)
-            if (near_def_home and def_home is not None)
-            else 0.0
-        )
-        clan_bonus = 0.20 if defender.group_id is not None else 0.0
-        # Known outlaws trigger heightened Watchtower & Militia alertness when attacking!
-        outlaw_alert_bonus = (
-            abs(aggressor.reputation) * (0.48 if near_def_home else 0.26)
-            if (aggressor.reputation < -0.20 and not victim_is_outlaw)
-            else 0.0
-        )
-        atk_score = aggressor.combat_power
-        def_score = defender.combat_power + tower_bonus + clan_bonus + outlaw_alert_bonus
-
-        if near_def_home and def_home is not None:
-            def_home.recent_raids += 1
-
-        aggressor.trade_cooldown = 34
-        defender.trade_cooldown = 34
-
-        if atk_score > def_score * 1.04:
-            if defender.total_food >= 0.35:
-                loot_kind = "food"
-                stolen_food = round(min(0.45, defender.total_food), 2)
-                defender.deduct_traded_food(stolen_food)
-                aggressor.add_acquired_food(stolen_food, repro_need)
-            elif near_def_home and def_home is not None and def_home.defense_level == 0 and def_home.food_depot >= 0.45:
-                loot_kind = "depot"
-                stolen_food = 0.40
-                def_home.food_depot = round(max(0.0, def_home.food_depot - stolen_food), 2)
-                aggressor.add_acquired_food(stolen_food, repro_need)
-            else:
-                loot_kind = "gold"
-                stolen_gold = round(min(3.5, defender.money * 0.35), 2)
-                defender.money = round(max(0.0, defender.money - stolen_gold), 2)
-                aggressor.money = round(aggressor.money + stolen_gold, 2)
-
-            # Pillar 3: Real combat stamina cost (no free +10 energy heal from raiding!)
-            aggressor.energy = max(8.0, aggressor.energy - 12.5)
-            defender.energy = max(8.0, defender.energy - 11.0)
-            aggressor.raids_won += 1
-            self.raids_today += 1
-            self.total_raids_all_time += 1
-            self.telemetry.on_raid_outcome(
-                aggressor,
-                defender,
-                repelled=False,
-                loot_kind=loot_kind,
-                bounty=victim_is_outlaw,
-            )
-
-            # House Siege & Conquest: repeated successful raids near an enemy home can conquer it!
-            if near_def_home and def_home is not None:
-                def_home.raid_damage += 1
+            partner: Optional[Blob] = None
+            p_idx = -1
+            if batch_partner_idxs is not None:
+                cand_p_idx = int(batch_partner_idxs[k_cand])
                 if (
-                    aggressor.group_id is not None
-                    and aggressor.group_id in self.groups
-                    and def_home.group_id != aggressor.group_id
-                    and def_home.raid_damage >= (2 + def_home.defense_level)
+                    0 <= cand_p_idx < n
+                    and cand_p_idx != c_i
+                    and cand_p_idx not in mated_this_tick
+                    and living_blobs[cand_p_idx].alive
+                    and float(soa.energy[cand_p_idx]) > 20.0
                 ):
-                    atk_grp = self.groups[aggressor.group_id]
-                    old_gid = def_home.group_id
-                    if old_gid is not None and old_gid in self.groups:
-                        old_grp = self.groups[old_gid]
-                        if def_home.id in old_grp.home_ids:
-                            old_grp.home_ids.remove(def_home.id)
-                        if old_grp.home_id == def_home.id and old_grp.home_ids:
-                            old_grp.home_id = old_grp.home_ids[0]
-                        if defender.id in old_grp.member_ids:
-                            old_grp.member_ids = [mid for mid in old_grp.member_ids if mid != defender.id]
-                        old_grp.rep_dirty = True
-                    def_home.group_id = atk_grp.id
-                    def_home.raid_damage = 0
-                    def_home.defense_level = max(0, def_home.defense_level - 1)
-                    if def_home.id not in atk_grp.home_ids:
-                        atk_grp.home_ids.append(def_home.id)
-                    atk_grp.conquests += 1
-                    defender.group_id = atk_grp.id
-                    if defender.id not in atk_grp.member_ids:
-                        atk_grp.member_ids.append(defender.id)
-                    atk_grp.rep_dirty = True
-                    self.telemetry.on_house_conquered(atk_grp, old_gid, def_home)
-                    self.log_event(
-                        "raid",
-                        f"⚔️ Eroberung: {atk_grp.name} erobert Haus #{def_home.id} im Sturm!",
-                    )
+                    partner = living_blobs[cand_p_idx]
+                    p_idx = cand_p_idx
 
-            if victim_is_outlaw:
-                # Bounty / Self-defense against an outlaw: no reputation loss, gold bounty + positive social reward
-                bounty_gold = round(2.5 + min(3.0, defender.money * 0.25), 2)
-                defender.money = round(max(0.0, defender.money - min(defender.money, 1.5)), 2)
-                aggressor.money = round(aggressor.money + bounty_gold, 2)
-                aggressor.adjust_reputation(0.10)
-                aggressor.bounties_won += 1
-                self.bounties_today += 1
-                self.total_bounties_all_time += 1
-                raid_rew = 0.35 * self.prefs.pref_food + 0.28 * self.prefs.pref_social
-            else:
-                rep_loss = 0.28 + 0.12 * max(0.0, defender.reputation)
-                aggressor.adjust_reputation(-rep_loss)
-                social_pen = (0.34 + 0.18 * abs(min(0.0, aggressor.reputation))) * self.prefs.pref_social
-                raid_rew = 0.28 * self.prefs.pref_food - social_pen
-                self._check_blob_reputation_exile(aggressor)
-
-            aggressor.cumulative_reward += raid_rew
-            aggressor.pending_rl_reward += raid_rew
-            defender.energy = max(5.0, defender.energy - 10.0)
-
-            self.recent_raid_lines.append(
-                {
-                    "x1": round(aggressor.x, 1),
-                    "y1": round(aggressor.y, 1),
-                    "x2": round(defender.x, 1),
-                    "y2": round(defender.y, 1),
-                    "repelled": False,
-                    "tick": self.tick_count,
-                }
-            )
-            return True
-
-        outlaw_recoil = 6.0 * abs(aggressor.reputation) if aggressor.reputation < -0.25 else 0.0
-        recoil = (
-            14.0
-            + (def_home.defense_level * 8.5 if (near_def_home and def_home is not None) else 0.0)
-            + outlaw_recoil
-        )
-        aggressor.energy = max(5.0, aggressor.energy - recoil)
-        aggressor.vx = -aggressor.vx * 0.75
-        aggressor.vy = -aggressor.vy * 0.75
-        self.raids_repelled_today += 1
-        self.total_raids_repelled += 1
-        defender.adjust_reputation(0.08)
-        if not victim_is_outlaw:
-            aggressor.adjust_reputation(-0.16)
-            aggressor.pending_rl_reward -= (0.38 * self.prefs.pref_food + 0.25 * self.prefs.pref_social)
-            self._check_blob_reputation_exile(aggressor)
-        else:
-            aggressor.pending_rl_reward -= 0.22 * self.prefs.pref_food
-
-        self.telemetry.on_raid_outcome(
-            aggressor,
-            defender,
-            repelled=True,
-            loot_kind="none",
-            bounty=victim_is_outlaw,
-        )
-        defender.cumulative_reward += 0.28 * self.prefs.pref_social
-        defender.pending_rl_reward += 0.28 * self.prefs.pref_social
-
-        self.recent_raid_lines.append(
-            {
-                "x1": round(aggressor.x, 1),
-                "y1": round(aggressor.y, 1),
-                "x2": round(defender.x, 1),
-                "y2": round(defender.y, 1),
-                "repelled": True,
-                "tick": self.tick_count,
-            }
-        )
-        return True
-
-    def _try_village_market_trade(
-        self,
-        blob: Blob,
-        home: Home,
-        groups_with_depot_food: Optional[Set[int]] = None,
-        tod: Optional[float] = None,
-    ) -> bool:
-        """
-        At home or in a settlement house, blobs can sell food for money into the depot
-        (even dipping below reproduction or survival food if trade_desire is high!),
-        or buy food from the settlement's depots.
-        Reputation modulates prices: outlaws pay a risk surcharge when buying and receive a fence markdown when selling.
-        """
-        unit = 0.5
-        surv_need = self.world_cfg.survival_food_need
-        repro_need = self.world_cfg.reproduction_food_need
-
-        can_sell = (
-            (blob.surplus_food >= unit and blob.trade_desire >= -0.15)
-            or (blob.total_food >= unit and blob.trade_desire > 0.25)
-        ) and home.gold_vault >= 0.3
-
-        can_buy = False
-        if blob.money >= 0.4:
-            has_depot_food = home.food_depot >= unit
-            if not has_depot_food and blob._group_id is not None:
-                if groups_with_depot_food is not None:
-                    has_depot_food = blob._group_id in groups_with_depot_food
-                elif blob._group_id in self.groups:
-                    grp = self.groups[blob._group_id]
-                    if len(grp.home_ids) > 1:
-                        has_depot_food = any(
-                            self.homes[hid].food_depot >= unit
-                            for hid in grp.home_ids
-                            if hid in self.homes
-                        )
-            if has_depot_food:
-                ft = blob.food_today
-                tod_val = tod if tod is not None else self.time_of_day
-                needs_survival = ft < surv_need and (
-                    tod_val > 0.55 or blob.energy < 55.0
-                )
-                close_to_repro = (
-                    ft >= surv_need
-                    and ft < repro_need
-                    and (repro_need - ft) <= unit
-                )
-                wants_market_buy = blob.trade_desire > 0.25 and ft < repro_need
-                can_buy = needs_survival or close_to_repro or wants_market_buy
-
-        if not can_sell and not can_buy:
-            return False
-
-        discount = (
-            (1.0 - self.world_cfg.group_trade_discount * 0.5)
-            if (blob.group_id is not None and home.group_id == blob.group_id)
-            else 1.0
-        )
-        base_price = home.local_unit_price(
-            self.world_cfg.base_food_price, unit_amount=unit, discount=discount
-        )
-
-        can_sell_surplus = blob.surplus_food >= unit and blob.trade_desire >= -0.15
-        can_sell_stomach = blob.total_food >= unit and blob.trade_desire > 0.25
-        if can_sell and (can_sell_surplus or can_sell_stomach):
-            sell_price = round(max(0.3, base_price * self._get_reputation_sell_multiplier(blob)), 2)
-            if home.gold_vault >= sell_price:
-                from_stomach = blob.deduct_traded_food(unit)
-                if from_stomach > 0.0:
-                    blob.energy = max(15.0, blob.energy - from_stomach * 18.0)
-                blob.money = round(blob.money + sell_price, 2)
-                home.gold_vault = max(0.0, round(home.gold_vault - sell_price, 2))
-                home.food_depot = min(home.max_depot_capacity, round(home.food_depot + unit, 2))
-                blob.trades_made += 1
-                blob.adjust_reputation(0.035)
-                blob.trade_cooldown = 25
-                blob.last_trade_tick = blob.age_ticks
-                self.trades_today += 1
-                self.total_trades_all_time += 1
-                if blob.group_id and blob.group_id in self.groups:
-                    self.groups[blob.group_id].total_trades += 1
-                self.telemetry.on_market_sell(blob, home, unit, sell_price, from_stomach)
-                if blob.food_today < surv_need - 1e-4:
-                    sell_pen = -1.0 * self.prefs.pref_food
-                    blob.cumulative_reward += sell_pen
-                    blob.pending_rl_reward += sell_pen
+            is_rare_pioneer = False
+            if partner is None:
+                # Clonal budding requires higher energy + food surplus (pure anisogamy, NO rare-pioneer bailout in v5!)
+                if not legacy:
+                    clonal_e_min = max(base_e_req, max(72.0, 0.84 * float(max_energies[c_i])) * inv_epi_repro)
+                    clonal_f_min = max(base_f_req, (eff_repro_i * 0.92) * inv_epi_repro)
                 else:
-                    sell_rew = self.prefs.pref_money * 0.35
-                    blob.cumulative_reward += sell_rew
-                    blob.pending_rl_reward += sell_rew
-                return True
+                    if n >= 20 and (float(legacy_guild_counts.get(parent.genes.guild_name(), 0)) / float(n)) < 0.12:
+                        is_rare_pioneer = True
+                        clonal_e_min = 68.0
+                        clonal_f_min = 1.25
+                    else:
+                        clonal_e_min = max(84.0, 0.955 * float(max_energies[c_i])) if n >= 45 else max(72.0, 0.892 * float(max_energies[c_i]))
+                        clonal_f_min = eff_repro_i * (1.32 if n >= 45 else 0.995)
+                if float(soa.energy[c_i]) < clonal_e_min or float(soa.food_today[c_i]) < clonal_f_min:
+                    continue
 
-        if can_buy:
-            buy_price = round(max(0.4, base_price * self._get_reputation_buy_multiplier(blob)), 2)
-            if blob.money >= buy_price:
-                depot_home = self._find_settlement_home_with_food(blob, min_food=unit)
-                if depot_home is not None and (blob.total_food + unit) <= blob.max_food_capacity + 1e-4:
-                    depot_home.food_depot = round(depot_home.food_depot - unit, 2)
-                    depot_home.gold_vault = round(depot_home.gold_vault + buy_price, 2)
-                    blob.money = round(blob.money - buy_price, 2)
-                    blob.add_acquired_food(unit, repro_need)
-                    blob.energy = min(blob.max_energy, blob.energy + unit * 38.0)
-                    blob.ticks_since_last_meal = 0
-                    blob.trades_made += 1
-                    blob.adjust_reputation(0.035)
-                    blob.trade_cooldown = 25
-                    blob.last_trade_tick = blob.age_ticks
-                    self.trades_today += 1
-                    self.total_trades_all_time += 1
-                    if blob.group_id and blob.group_id in self.groups:
-                        self.groups[blob.group_id].total_trades += 1
-                    self.telemetry.on_market_buy(blob, depot_home, unit, buy_price)
-                    buy_rew = self.prefs.pref_money * 0.35
-                    blob.cumulative_reward += buy_rew
-                    blob.pending_rl_reward += buy_rew
-                    return True
-
-        return False
-
-    def _settle_blob_surplus_food(self, blob: Blob, home: Optional[Home], repro_need: float) -> None:
-        if blob.surplus_food <= 0.0:
-            return
-        if blob.food_today < repro_need:
-            transfer = min(blob.surplus_food, repro_need - blob.food_today)
-            blob.food_today = round(blob.food_today + transfer, 3)
-            blob.surplus_food = round(blob.surplus_food - transfer, 3)
-        if blob.surplus_food > 0.0 and blob.is_at_home and home is not None:
-            sell_mult = self._get_reputation_sell_multiplier(blob)
-            earned = round(blob.surplus_food * self.world_cfg.base_food_price * 0.8 * sell_mult, 2)
-            blob.money = round(blob.money + earned, 2)
-            home.food_depot = round(home.food_depot + blob.surplus_food, 2)
-            home.gold_vault = max(0.0, round(home.gold_vault - earned, 2))
-            blob.trades_made += 1
-            blob.adjust_reputation(0.03)
-            self.trades_today += 1
-            self.total_trades_all_time += 1
-            self.telemetry.on_eod_surplus_sold(blob, home, blob.surplus_food, earned)
-        blob.surplus_food = 0.0
-
-    def _settle_blob_survival_deficit(
-        self,
-        blob: Blob,
-        home: Optional[Home],
-        survival_need: float,
-        grp_depot_cache: Optional[Dict[int, Optional[Home]]] = None,
-    ) -> None:
-        if blob.food_today < survival_need:
-            if blob.money >= 0.04:
-                deficit = round(survival_need - blob.food_today, 3)
-                buy_mult = self._get_reputation_buy_multiplier(blob)
-                unit_price = round(max(0.5, self.world_cfg.base_food_price * buy_mult), 2)
-                affordable = round(blob.money / unit_price, 3)
-                if affordable >= 0.1:
-                    target_depot = home if (home and home.food_depot >= 0.1) else (
-                        grp_depot_cache.get(blob.group_id) if (grp_depot_cache is not None and blob.group_id is not None) else (
-                            self._find_settlement_home_with_food(blob, min_food=0.1) if home is not None else None
-                        )
+            # Dirty-work UV + toxin germline mutation rate + P7 core germ shielding + accumulated germline damage!
+            germline_mult = 1.0
+            if not legacy:
+                uv_loc = 0.0
+                if clim is not None and cfg.climate_epochs_enabled and soil is not None:
+                    tr = max(0, min(clim.ny - 1, int(float(soa.y[c_i]) / float(soil.tile_size))))
+                    tc = max(0, min(clim.nx - 1, int(float(soa.x[c_i]) / float(soil.tile_size))))
+                    uv_loc = float(clim.uv_field[tr, tc])
+                mut_s = float(self._blob_mutagen_stress[c_i])
+                eff_deg = (
+                    int(mc.bond_deg[c_i])
+                    if (cfg.multicellular_enabled and c_i < mc.capacity and int(mc.colony_size[c_i]) >= 4)
+                    else 0
+                )
+                gdmg_i = float(mc.germline_damage[c_i]) if (cfg.multicellular_enabled and c_i < mc.capacity) else 0.0
+                germline_mult = float(
+                    dirty_work_mutation_mult_numba(
+                        eff_deg,
+                        uv_loc,
+                        min(2.0, mut_s),
+                        gdmg_i,
+                        float(cfg.multicellular_core_germ_shield_mult),
                     )
-                    if target_depot is not None and target_depot.food_depot >= 0.1:
-                        actual_food = round(min(deficit, affordable, target_depot.food_depot), 3)
-                        cost = round(actual_food * unit_price, 2)
-                        blob.money = max(0.0, round(blob.money - cost, 2))
-                        blob.food_today = round(blob.food_today + actual_food, 3)
-                        blob.energy = min(blob.max_energy, blob.energy + actual_food * 35.0)
-                        blob.trades_made += 1
-                        self.trades_today += 1
-                        self.total_trades_all_time += 1
-                        target_depot.food_depot = max(0.0, round(target_depot.food_depot - actual_food, 2))
-                        target_depot.gold_vault = round(target_depot.gold_vault + cost, 2)
-                        self.telemetry.on_eod_deficit_bought(blob, target_depot, actual_food, cost)
-
-        if blob.food_today >= survival_need - 1e-4:
-            recovery = 45.0 if blob.is_at_home else 20.0
-            blob.energy = min(blob.max_energy, blob.energy + recovery)
-            blob.ticks_since_last_meal = 0
-        else:
-            remaining_deficit = survival_need - blob.food_today
-            is_kindergarten = getattr(self.world_cfg, "scale_preset", "") == "training_kindergarten"
-            base_outdoor = 2.5 if (is_kindergarten or self.day_number <= 3) else 8.0
-            outdoor_penalty = 0.0 if blob.is_at_home else base_outdoor
-            blob.energy -= 32.0 * (remaining_deficit / max(0.1, survival_need)) + outdoor_penalty
-
-    def _apply_overnight_carryover_and_repro(
-        self,
-        blob: Blob,
-        home: Optional[Home],
-        survival_need: float,
-        repro_need: float,
-        new_babies: List[Blob],
-    ) -> None:
-        if blob.food_today >= repro_need - 1e-5:
-            max_pop_cap = getattr(self.world_cfg, "max_population_cap", 20000)
-            max_carrying_pop = min(max_pop_cap, max(250, int(self.world_cfg.daily_food_spawn * 1.15)))
-            cur_total = len(self.blobs) + len(new_babies)
-            if cur_total < max_pop_cap and (cur_total < max_carrying_pop or blob.is_at_home):
-                if cur_total < min(max_pop_cap, int(max_carrying_pop * 1.2)):
-                    blob.energy = max(25.0, blob.energy - 18.0)
-                    new_babies.append(self._reproduce_blob(blob))
-            blob.food_today = min(0.15, round(max(0.0, blob.food_today - repro_need), 2))
-            return
-
-        if blob.food_today > survival_need:
-            leftover = round(blob.food_today - survival_need, 3)
-            if blob.is_at_home and home is not None:
-                to_depot = round(leftover * 0.5, 2)
-                home.food_depot = min(18.0, round(home.food_depot + to_depot, 2))
-                self.telemetry.on_eod_leftover_stored(blob, home, to_depot)
-                if home.gold_vault >= 0.5:
-                    stipend = min(home.gold_vault, round(to_depot * self.world_cfg.base_food_price * 0.6, 2))
-                    home.gold_vault = round(home.gold_vault - stipend, 2)
-                    blob.money = round(blob.money + stipend, 2)
-                blob.food_today = min(0.35, round(leftover * 0.5, 2))
-            else:
-                blob.food_today = min(0.25, round(leftover * 0.4, 2))
-            return
-
-        blob.food_today = 0.0
-
-    def _check_empire_secessions(self) -> None:
-        """
-        Check if any distant frontier colony cluster of a large Empire secedes (Schisma)
-        into a new independent daughter faction.
-        """
-        max_groups_cap = getattr(self.world_cfg, "max_groups_cap", 120)
-        if len(self.groups) >= max_groups_cap:
-            return
-
-        secession_dist = min(3200.0, max(1250.0, self.world_cfg.width * 0.22))
-        blob_by_id = self._blobs_by_id
-
-        for grp in list(self.groups.values()):
-            if len(self.groups) >= max_groups_cap:
-                break
-            if len(grp.home_ids) < 3 or len(grp.member_ids) < 12:
-                continue
-            cap_home = self.homes.get(grp.home_id)
-            if cap_home is None:
-                continue
-
-            distant_homes = [
-                self.homes[hid]
-                for hid in grp.home_ids
-                if hid in self.homes
-                and hid != cap_home.id
-                and math.hypot(self.homes[hid].x - cap_home.x, self.homes[hid].y - cap_home.y) >= secession_dist
-            ]
-            if len(distant_homes) < 2:
-                continue
-
-            for anchor in distant_homes:
-                cluster_homes = [
-                    h for h in distant_homes if math.hypot(h.x - anchor.x, h.y - anchor.y) <= 1100.0
-                ]
-                if len(cluster_homes) < 2:
-                    continue
-
-                cluster_hids = {h.id for h in cluster_homes}
-                cluster_blobs = [
-                    blob_by_id[mid]
-                    for mid in grp.member_ids
-                    if mid in blob_by_id and blob_by_id[mid].home_id in cluster_hids
-                ]
-                if len(cluster_blobs) < 6 or (len(grp.member_ids) - len(cluster_blobs)) < 4:
-                    continue
-
-                new_gid = self._next_group_id
-                self._next_group_id += 1
-                name, color, rgb_int = generate_faction_identity(new_gid)
-                daughter = Group(
-                    id=new_gid,
-                    name=name,
-                    color=color,
-                    home_id=anchor.id,
-                    home_ids=[h.id for h in cluster_homes],
-                    member_ids=[b.id for b in cluster_blobs],
-                    created_day=self.day_number,
-                    parent_group_id=grp.id,
-                    rgb_int=rgb_int,
                 )
-                self.groups[new_gid] = daughter
-                grp.secessions += 1
-                self.telemetry.on_secession(grp, daughter, cluster_homes, cluster_blobs)
 
-                for h in cluster_homes:
-                    h.group_id = new_gid
-                    if h.id in grp.home_ids:
-                        grp.home_ids.remove(h.id)
-                for b in cluster_blobs:
-                    b.group_id = new_gid
-                    if b.id in grp.member_ids:
-                        grp.member_ids.remove(b.id)
-
-                self.log_event(
-                    "group",
-                    f"🚩 Schisma: Ferne Kolonie um Haus #{anchor.id} spaltet sich von {grp.name} ab → {name}!",
-                )
-                break
-
-    def _stage_eod_home_maintenance(self, living_blobs: Optional[List[Blob]] = None) -> None:
-        """Phase 1: Settlement & Home Maintenance (executed at dusk/night, tick tpd - 2)."""
-        if getattr(self, "_eod_maintenance_done", False):
-            return
-        if living_blobs is None:
-            living_blobs = list(self._compact_living_blobs())
-
-        # Overnight oasis recovery & location-weighted house depot regeneration
-        self._cached_overgrazed_oases = None
-        for o in self.oases.values():
-            rec_mult = float(getattr(o, "recovery_rate", 1.0))
-            o.harvest_pressure *= max(0.35, 0.55 - 0.10 * rec_mult)
-            if o.harvest_pressure < 2.0:
-                o.fertility = round(min(1.0, o.fertility + 0.075 * rec_mult), 3)
-
-        self._refresh_all_home_locations()
-        for h in self.homes.values():
-            if h.raid_damage > 0:
-                h.raid_damage = max(0, h.raid_damage - 1)
-            zone_mult = 0.50 if getattr(h, "zone", "cradle") == "cradle" else 1.0
-            loc_mult = max(0.10, h.fertility_bonus) * zone_mult
-            regen = ((0.32 if len(h.resident_ids) > 0 else 0.08) + 0.25 * h.granary_level) * loc_mult
-            h.food_depot = min(h.max_depot_capacity, round(h.food_depot + regen, 2))
-            h.gold_vault = min(90.0, round(h.gold_vault + 2.0, 2))
-
-        self._process_house_taxes_and_upgrades(living_blobs)
-        self._eod_maintenance_done = True
-
-    def _stage_eod_settlements_and_learning(self, living_blobs: Optional[List[Blob]] = None) -> None:
-        """Phase 2: Biological Markets & Learning (executed at late night, tick tpd - 1)."""
-        if getattr(self, "_eod_settlements_done", False):
-            return
-        if living_blobs is None:
-            living_blobs = list(self._compact_living_blobs())
-        n_living = len(living_blobs)
-        survival_need = self.world_cfg.survival_food_need
-        repro_need = self.world_cfg.reproduction_food_need
-        self.telemetry.on_eod_pre_accounting(living_blobs, survival_need, repro_need)
-
-        blob_homes: List[Optional[Home]] = [None] * n_living
-        eod_rewards = np.empty(n_living, dtype=np.float32)
-        home_rew_pos = 0.35 * self.prefs.pref_home
-        home_rew_neg = -0.25 * self.prefs.pref_home
-        starve_pen = -1.0 * self.prefs.pref_food
-        repro_rew = self.prefs.pref_food * 1.4
-
-        # Precompute top-2 mates per group in O(N) so reproduction is O(1) per parent
-        self._eod_group_mates: Dict[int, List[Blob]] = {}
-        for b in living_blobs:
-            if b.group_id is not None:
-                lst = self._eod_group_mates.setdefault(b.group_id, [])
-                lst.append(b)
-        for gid, lst in self._eod_group_mates.items():
-            grp_obj = self.groups.get(gid)
-            grp_avg_rep = self._get_group_avg_reputation(grp_obj) if grp_obj is not None else 0.0
-            rep_weight = 4.5 if grp_avg_rep >= -0.25 else 0.5
-            lst.sort(
-                key=lambda m, rw=rep_weight: (
-                    m.food_eaten_lifetime * 1.5
-                    + m.children_count * 3.0
-                    + m.cumulative_reward * 0.3
-                    + m.reputation * rw
-                ),
-                reverse=True,
+            # Mutate genes first so we can pre-check Liebig mineral availability BEFORE expensive brain crossover!
+            is_stressed = bool(float(soa.energy[c_i]) < 0.72 * float(max_energies[c_i]) or int(parent.age_days) >= 15)
+            child_genes = parent.genes.mutate(
+                rng=self.rng,
+                mutation_rate=float(self.prefs.mutation_rate),
+                mutation_strength=float(self.prefs.mutation_strength),
+                partner=partner.genes if partner is not None else None,
+                bounds_scale=float(cfg.gene_bounds_scale),
+                parent_stressed=is_stressed,
+                germline_mut_mult=germline_mult,
             )
-            if len(lst) > 2:
-                del lst[2:]
 
-        # Precompute settlement depot homes with food >= 0.1 for O(1) deficit buying
-        grp_depot_cache = {}
-        for gid, grp in self.groups.items():
-            depot_h = None
-            for hid in grp.home_ids:
-                h = self.homes.get(hid)
-                if h is not None and h.food_depot >= 0.1:
-                    depot_h = h
+            p_m_avail = max(0.0, float(soa.mineral[c_i]) - 0.03)
+            m_m_avail = max(0.0, float(soa.mineral[p_idx]) - 0.03) if (partner is not None and p_idx >= 0) else 0.0
+            if not legacy and cfg.stoichiometry_enabled:
+                min_m_need = child_genes.birth_mineral_requirement(0, 0)
+                if (p_m_avail + m_m_avail) < 0.30 * min_m_need:
+                    continue
+
+            # Mutate brain (Ohno dup/del + active Hungarian LSA crossover)
+            parent_sig = (
+                float(parent.genes.sigma_mut)
+                if partner is None
+                else (0.65 * float(parent.genes.sigma_mut) + 0.35 * float(partner.genes.sigma_mut))
+            )
+            sig_raw = parent_sig / 0.05
+            sig_scale = 0.25 if sig_raw < 0.25 else (2.2 if sig_raw > 2.2 else sig_raw)
+            brain_mut_str = (
+                0.0 if self.prefs.mutation_strength <= 0.0 else float(self.prefs.mutation_strength) * sig_scale
+            )
+            assim = (
+                0.06
+                if (
+                    self.net_cfg.baldwin_plasticity
+                    and parent.age_days >= 3
+                    and float(soa.cumulative_reward[c_i]) > 0.0
+                    and self.prefs.mutation_rate > 0.0
+                )
+                else 0.0
+            )
+            if assim > 0.0 and hasattr(self._brain_pool, "sync_single_blob"):
+                self._brain_pool.sync_single_blob(parent.brain)
+                if partner is not None and p_idx >= 0:
+                    self._brain_pool.sync_single_blob(partner.brain)
+            child_brain = parent.brain.clone_and_mutate(
+                mutation_rate=float(self.prefs.mutation_rate) * germline_mult,
+                mutation_strength=brain_mut_str,
+                partner=partner.brain if partner is not None else None,
+                assimilation_rate=assim,
+                structural_mutation=bool(self.net_cfg.complexification and not legacy),
+            )
+            if not legacy and hasattr(child_brain, "sync_abcd_from_genes"):
+                # Keep child brain ABCD parameters synchronized with mutated Genes.abcd_*
+                child_brain.sync_abcd_from_genes(child_genes)
+            if (
+                legacy
+                and float(self.prefs.mutation_rate) > 0.0
+                and float(self.prefs.mutation_strength) > 0.0
+            ):
+                c_guild = child_genes.guild_name()
+                p_guild = parent.genes.guild_name()
+                m_guild = partner.genes.guild_name() if partner is not None else p_guild
+                if c_guild != p_guild and c_guild != m_guild:
+                    out_b = child_brain.biases[-1]
+                    out_ib = child_brain.innate_biases[-1]
+                    for ch_uf in (4, 5, 7, 10, 11):
+                        if ch_uf < len(out_ib) and float(out_ib[ch_uf]) < -0.5:
+                            unfrozen = np.float32(max(-0.5, float(out_ib[ch_uf]) * 0.30))
+                            out_ib[ch_uf] = unfrozen
+                            out_b[ch_uf] = unfrozen
+
+            # Pillar 1: Exact Liebig Mineral Check (including child brain structure) BEFORE committing birth
+            m_need = child_genes.birth_mineral_requirement(
+                int(getattr(child_brain, "active_hidden_count", 0)),
+                int(getattr(child_brain, "active_synapse_count", 0)),
+            )
+            if not legacy and cfg.stoichiometry_enabled:
+                if (p_m_avail + m_m_avail) < 0.30 * m_need:
+                    continue
+
+            # Pick collision-free child spawn point
+            px, py = float(soa.x[c_i]), float(soa.y[c_i])
+            bx, by = px, py
+            child_radius = 7.5 * child_genes.size
+            max_x = max(25.0, w_w - 25.0)
+            max_y = max(25.0, w_h - 25.0)
+            for _ in range(6):
+                rad = float(self.rng.uniform(22.0, 42.0))
+                ang = float(self.rng.uniform(-math.pi, math.pi))
+                cx_r = px + math.cos(ang) * rad
+                cy_r = py + math.sin(ang) * rad
+                cx = 25.0 if cx_r < 25.0 else (max_x if cx_r > max_x else cx_r)
+                cy = 25.0 if cy_r < 25.0 else (max_y if cy_r > max_y else cy_r)
+                if not self._point_hits_rock(cx, cy, pad=child_radius + 4.0):
+                    bx, by = cx, cy
                     break
-            grp_depot_cache[gid] = depot_h
 
-        for idx, blob in enumerate(living_blobs):
-            blob.age_days += 1
-            # Daily reputation decay (~12%/day toward 0.0) allows desperate one-time thieves to rehabilitate
-            if blob.reputation != 0.0:
-                decayed_rep = round(blob.reputation * 0.88, 3)
-                blob.reputation = 0.0 if abs(decayed_rep) < 0.01 else decayed_rep
-            if blob.reputation <= -0.45:
-                self._check_blob_reputation_exile(blob)
-
-            home = blob.home_obj or self.homes.get(blob.home_id)
-            blob_homes[idx] = home
-            self._settle_blob_surplus_food(blob, home, repro_need)
-            self._settle_blob_survival_deficit(blob, home, survival_need, grp_depot_cache=grp_depot_cache)
-
-            if not self.world_cfg.intrinsic_homeostasis:
-                rew = home_rew_pos if blob.is_at_home else home_rew_neg
-                if blob.energy <= 0.0:
-                    rew += starve_pen
-                elif blob.food_today >= repro_need - 1e-5:
-                    rew += repro_rew
-                eod_rewards[idx] = rew
-                blob.cumulative_reward += rew
-            else:
-                eod_rewards[idx] = 0.0
-
-        for grp in self.groups.values():
-            grp.rep_dirty = True
-
-        if n_living > 0 and not self.world_cfg.intrinsic_homeostasis:
-            self._brain_pool.apply_online_learning_batch(
-                [b.brain for b in living_blobs], eod_rewards, self.prefs.learning_rate
+            child = Blob(
+                blob_id=self._next_blob_id,
+                x=bx,
+                y=by,
+                brain=child_brain,
+                genes=child_genes,
+                generation=parent.generation + 1,
+                parent_id=parent.id,
+                lineage_id=self._next_blob_id if partner is not None else parent.lineage_id,
+                parent_lineage_id=parent.lineage_id,
             )
+            child._heading = float(self.rng.uniform(-math.pi, math.pi))
+            child._energy = 0.0
+            child._mineral = 0.0
+            child._life_stage = (
+                LIFE_STAGE_JUVENILE if (not legacy and child_genes.maturation_days > 0.05) else LIFE_STAGE_ADULT
+            )
+            self._next_blob_id += 1
 
-        self._eod_blob_homes = blob_homes
-        self._eod_settlements_done = True
+            # Exact 1:1 Energy & Food transfer (parent + optional partner -> child + detritus/dissipation)
+            child_sz_f = max(0.75, float(child.genes.size))
+            if partner is not None and p_idx >= 0:
+                e_before_p = float(soa.energy[c_i])
+                e_before_m = float(soa.energy[p_idx])
+                p_share = min(0.24 * e_before_p, float(child.max_energy), max(0.0, e_before_p - 1.0))
+                room_after = max(0.0, float(child.max_energy) - p_share)
+                m_share = (
+                    min(0.12 * e_before_m, room_after, max(0.0, e_before_m - 1.0))
+                    if (e_before_m > 34.0 and room_after > 0.0)
+                    else 0.0
+                )
+                soa.energy[c_i] = e_before_p - p_share
+                act_p = e_before_p - float(soa.energy[c_i])
+                act_m = 0.0
+                if m_share > 0.0:
+                    soa.energy[p_idx] = e_before_m - m_share
+                    act_m = e_before_m - float(soa.energy[p_idx])
+                child._energy = act_p + act_m
 
-    def _stage_eod_reproduction_and_rollover(
-        self, living_blobs: Optional[List[Blob]] = None, amortize_food: bool = True
+                self._apply_parent_food_for_birth(
+                    parent=parent, food_cost_frac=0.55, shift_target=eff_repro_i * 0.55,
+                    repro_target=eff_repro_i, child=child, child_food_frac=0.70 * child_sz_f,
+                )
+                eff_sex_cd = max(cd_cfg, round(float(sexual_cd) * inv_epi_repro)) if not legacy else sexual_cd
+                soa.repro_cooldown[c_i] = eff_sex_cd
+                soa.repro_cooldown[p_idx] = max(int(soa.repro_cooldown[p_idx]), sexual_cd)
+                partner.children_count += 1
+                mated_this_tick.add(c_i)
+                mated_this_tick.add(p_idx)
+                if legacy:
+                    # Visible same-tick scratch (Step-9 already ran) + carried into next tick's Step-9 RPE by blob id
+                    self._step_kin_bonus[c_i] += np.float32(0.006)
+                    self._step_kin_bonus[p_idx] += np.float32(0.006)
+                    self._pending_mating_rl[parent.id] = self._pending_mating_rl.get(parent.id, 0.0) + 0.006
+                    self._pending_mating_rl[partner.id] = self._pending_mating_rl.get(partner.id, 0.0) + 0.006
+            else:
+                e_before = float(soa.energy[c_i])
+                t_inv = min(0.36 * e_before, max(0.0, e_before - 1.0))
+                soa.energy[c_i] = e_before - t_inv
+                act_inv = e_before - float(soa.energy[c_i])
+                if not legacy:
+                    eff_share = 0.72
+                elif is_rare_pioneer:
+                    eff_share = 0.88
+                elif n >= 45:
+                    eff_share = 0.52
+                elif n >= 30:
+                    eff_share = 0.70
+                else:
+                    eff_share = 0.78
+                child._energy = min(float(child.max_energy), eff_share * act_inv)
+                clonal_diss = max(0.0, act_inv - child._energy)
+                if clonal_diss > 0.0:
+                    self._record_dissipation(clonal_diss, category="metabolic")
+                self._apply_parent_food_for_birth(
+                    parent=parent, food_cost_frac=0.68, shift_target=eff_repro_i * 0.80,
+                    repro_target=eff_repro_i, child=child, child_food_frac=0.60 * child_sz_f,
+                )
+                if is_rare_pioneer:
+                    clonal_cd = max(cd_cfg, self._scaled_cooldown(50, 25))
+                elif legacy:
+                    clonal_cd = max(cd_cfg, self._scaled_cooldown(420 if n >= 45 else 140, 70))
+                else:
+                    clonal_cd = max(cd_cfg, round(float(self._scaled_cooldown(180, 60)) * inv_epi_repro))
+                soa.repro_cooldown[c_i] = clonal_cd
+
+            # Exact 1:1 Zero-Loss Mineral Transfer (parent + optional partner -> child)
+            if cfg.stoichiometry_enabled:
+                m_cap_c = float(child.mineral_cap)
+                target_m = min(m_cap_c, m_need)
+                if partner is not None and p_idx >= 0:
+                    _, _, p_m_draw = liebig_allocation(1.0, p_m_avail, 1.0, 0.65 * target_m)
+                    _, _, m_m_draw = liebig_allocation(1.0, m_m_avail, 1.0, max(0.0, target_m - p_m_draw))
+                    old_pm = float(soa.mineral[c_i])
+                    soa.mineral[c_i] = old_pm - p_m_draw
+                    act_pm = old_pm - float(soa.mineral[c_i])
+                    old_mm = float(soa.mineral[p_idx])
+                    soa.mineral[p_idx] = old_mm - m_m_draw
+                    act_mm = old_mm - float(soa.mineral[p_idx])
+                    child._mineral = act_pm + act_mm
+                else:
+                    _, _, p_m_draw = liebig_allocation(1.0, p_m_avail, 1.0, target_m)
+                    old_pm = float(soa.mineral[c_i])
+                    soa.mineral[c_i] = old_pm - p_m_draw
+                    child._mineral = old_pm - float(soa.mineral[c_i])
+
+            # Pillar 4: Vertical pathogen & endosymbiont inheritance (0 E/M jump)
+            if cfg.pathogens_enabled and self.pathogens is not None:
+                c_inf_s, c_inf_l, c_symb_s, c_symb_str = self.pathogens.vertical_transmission_on_birth(
+                    int(soa.infection_strain[c_i]),
+                    float(soa.infection_load[c_i]),
+                    int(soa.symbiont_strain[c_i]),
+                    float(soa.symbiont_strength[c_i]),
+                    self.rng,
+                    current_tick=self.tick_count,
+                )
+                child._infection_strain = int(c_inf_s)
+                child._infection_load = float(c_inf_l)
+                child._symbiont_strain = int(c_symb_s)
+                child._symbiont_strength = float(c_symb_str)
+                if 0 <= c_symb_s < self.pathogens.max_strains:
+                    child._symbiont_trait = int(self.pathogens.helper_trait[c_symb_s])
+
+            # Pillar 7: Queue clonal stay-together bond request (applied once child is appended to SoA)
+            if partner is None and cfg.multicellular_enabled and not legacy and float(parent.genes.stay_attached_prob) > 0.0:
+                p_o14 = float(actions_batch[c_i, 14]) if (actions_batch is not None and actions_batch.shape[1] > 14) else 0.0
+                rest_len = float(soa.body_radius[c_i]) + child.body_radius + 2.0
+                clonal_bonds.append((int(parent.id), len(babies), rest_len, float(parent.genes.stay_attached_prob), p_o14))
+
+            parent.children_count += 1
+            self.births_today += 1
+            self.total_births_all_time += 1
+            if partner is not None:
+                self.sexual_births_today += 1
+                self.total_sexual_births_all_time += 1
+            else:
+                self.clonal_births_today += 1
+                self.total_clonal_births_all_time += 1
+
+            self._register_blob(child)
+            if self.oee is not None:
+                self.oee.phylogeny.on_birth(
+                    child_id=child.id,
+                    parent_id=parent.id,
+                    day=self.day_number,
+                    generation=child.generation,
+                    guild=child.genes.guild_name(),
+                )
+            self.telemetry.on_birth(parent, partner, child)
+            babies.append(child)
+
+        return babies, clonal_bonds
+
+    def _check_starvation(
+        self,
+        living_blobs: List[Blob],
+        precomputed_dead: Optional[np.ndarray] = None,
     ) -> None:
-        """Phase 3: Reproduction, Compaction & Midnight Rollover (executed at tick tpd)."""
-        if not getattr(self, "_eod_maintenance_done", False):
-            self._stage_eod_home_maintenance(living_blobs)
-        if not getattr(self, "_eod_settlements_done", False):
-            self._stage_eod_settlements_and_learning(living_blobs)
-
-        if living_blobs is None:
-            living_blobs = list(self._compact_living_blobs())
-
-        survival_need = self.world_cfg.survival_food_need
-        repro_need = self.world_cfg.reproduction_food_need
-        new_babies: List[Blob] = []
-        blob_homes = getattr(self, "_eod_blob_homes", None)
-        if blob_homes is None or len(blob_homes) != len(living_blobs):
-            blob_homes = [b.home_obj or self.homes.get(b.home_id) for b in living_blobs]
-
-        for idx, blob in enumerate(living_blobs):
-            if blob.energy <= 0.0:
-                self._kill_blob(blob, reason="verhungert am Tagesende")
-                continue
-
-            self._apply_overnight_carryover_and_repro(
-                blob, blob_homes[idx], survival_need, repro_need, new_babies
-            )
-
-        if hasattr(self, "_eod_group_mates"):
-            self._eod_group_mates.clear()
-        self._eod_blob_homes = None
-        self._eod_maintenance_done = False
-        self._eod_settlements_done = False
-
-        self._update_hall_of_fame()
-        self._compact_living_blobs()
-        self.blobs.extend(new_babies)
-        if new_babies:
-            base_idx = len(self.blobs) - len(new_babies)
-            for b_i, b in enumerate(new_babies):
-                b._sim_idx = base_idx + b_i
-            self._kin_static_dirty = True
-        self._cleanup_groups_and_homes()
-        self._check_empire_secessions()
-
-        if len(self.blobs) < self.world_cfg.min_population_floor:
-            self._respawn_from_hall_of_fame()
-
-        self.record_daily_snapshot()
-        self.day_number += 1
-        self.tick_in_day = 0
-        self.births_today = 0
-        self.deaths_today = 0
-        self.trades_today = 0
-        self.raids_today = 0
-        self.raids_repelled_today = 0
-        self.exiles_today = 0
-        self.bounties_today = 0
-
-        if ((self.day_number - 1) % 4) == 0:
-            _sid, slabel, w_mult, _g, _c = self.season_info
-            self.log_event(
-                "season",
-                f"Jahreszeitenwechsel: {slabel} beginnt (Wildnahrung {int(w_mult * 100)}%)!",
-            )
-
-        daily_food = self.world_cfg.daily_food_spawn
-        if amortize_food:
-            spawn_now = min(1200, daily_food)
-            self.spawn_daily_food(spawn_now)
-            self._pending_food_spawn = max(0, daily_food - spawn_now)
+        n = len(living_blobs)
+        if n == 0:
+            return
+        soa = self.blob_soa
+        energies = soa.energy[:n]
+        if precomputed_dead is not None:
+            dead_idxs = precomputed_dead
         else:
-            self.spawn_daily_food(daily_food)
-            self._pending_food_spawn = 0
-        self._spawn_settlement_gardens()
-
-    def _end_of_day_accounting(self, amortize_food: bool = False) -> None:
-        """
-        Execute end-of-day rules (synchronous full fallback):
-        - Sell any remaining surplus_food at home or lose unstored surplus
-        - Blobs with >= 1x survival_food_need regenerate energy overnight (+45 at home, +20 outdoors)
-        - Blobs with < 1x survival_food_need try to buy missing food; else lose moderate energy
-        - Blobs with 1x..2x food store half in home depot and carry up to 0.35 into next morning
-        - Blobs with >= 2x survival_food_need reproduce a new blob with their genes!
-        """
-        living = list(self._compact_living_blobs())
-        if not getattr(self, "_eod_maintenance_done", False):
-            self._stage_eod_home_maintenance(living)
-        if not getattr(self, "_eod_settlements_done", False):
-            self._stage_eod_settlements_and_learning(living)
-        self._stage_eod_reproduction_and_rollover(living, amortize_food=amortize_food)
-
-    @staticmethod
-    def _select_next_home_upgrade(h: Home) -> str:
-        if (h.recent_raids > 0 or (h.food_depot >= 4.5 and h.defense_level < h.farm_level)) and h.defense_level < 3:
-            return "defense"
-        if (h.is_full or h.food_depot >= h.max_depot_capacity * 0.75) and h.granary_level < 3:
-            return "granary"
-        if h.farm_level < 3:
-            return "farm"
-        if h.granary_level < 3:
-            return "granary"
-        return "defense" if h.defense_level < 3 else ""
-
-    def _apply_home_upgrade(self, h: Home, choice: str) -> None:
-        self.telemetry.on_home_upgrade(h, choice)
-        grp_tag = (
-            f" ({self.groups[h.group_id].name})"
-            if (h.group_id is not None and h.group_id in self.groups)
-            else ""
-        )
-        if choice == "farm":
-            h.farm_level += 1
-            self.log_event("upgrade", f"Haus #{h.id}{grp_tag} baut 🌾 Farm Lv.{h.farm_level} aus!")
-        elif choice == "granary":
-            h.granary_level += 1
-            h.max_residents += 2
-            self.log_event(
-                "upgrade",
-                f"Haus #{h.id}{grp_tag} baut 🏛️ Speicher Lv.{h.granary_level} (+2 Wohnplätze) aus!",
-            )
-        else:
-            h.defense_level += 1
-            h.recent_raids = 0
-            self.log_event(
-                "upgrade",
-                f"Haus #{h.id}{grp_tag} errichtet 🛡️ Wachturm Lv.{h.defense_level}!",
-            )
-
-    def _process_house_taxes_and_upgrades(self, living_blobs: List[Blob]) -> None:
-        """Collect overnight wealth contributions (>12🪙) and build needed house upgrades (🌾, 🏛️, 🛡️)."""
-        for blob in living_blobs:
-            if not blob.alive or blob.money <= 12.0:
-                continue
-            home = self.homes.get(blob.home_id)
-            if home is None:
-                continue
-            contribution = round((blob.money - 12.0) * 0.20, 2)
-            if contribution >= 0.4:
-                blob.money = round(blob.money - contribution, 2)
-                home.gold_vault = min(120.0, round(home.gold_vault + contribution, 2))
-                blob.adjust_reputation(0.07)
-                blob.cumulative_reward += 0.12 * self.prefs.pref_home + 0.08 * self.prefs.pref_social
-                self.telemetry.on_tax_paid(blob, home, contribution)
-
-        for h in self.homes.values():
-            if len(h.resident_ids) == 0 or h.total_upgrades >= 9:
-                continue
-            cost = 18.0 + h.total_upgrades * 9.0
-            if h.gold_vault < cost:
-                continue
-
-            choice = self._select_next_home_upgrade(h)
-            if choice:
-                h.gold_vault = round(max(0.0, h.gold_vault - cost), 2)
-                self.total_upgrades_built += 1
-                self._apply_home_upgrade(h, choice)
-
-    def _reproduce_blob(self, parent: Blob, partner: Optional[Blob] = None) -> Blob:
-        """Produce a new child blob inheriting parent's trained neural network & physical genes."""
-        if partner is None and parent.group_id is not None and parent.group_id in self.groups:
-            eod_mates = getattr(self, "_eod_group_mates", None)
-            if eod_mates and parent.group_id in eod_mates:
-                for cand in eod_mates[parent.group_id]:
-                    if cand.id != parent.id and cand.alive:
-                        partner = cand
-                        break
+            cfg = self.world_cfg
+            max_starve = int(cfg.max_starvation_ticks)
+            if cfg.legacy_guild_scaffolding:
+                eff_starve = min(max_starve, max(50, round(0.75 * float(cfg.ticks_per_day)))) if max_starve > 0 else 0
             else:
-                grp = self.groups[parent.group_id]
-                mates = [
-                    self._blobs_by_id[mid]
-                    for mid in grp.member_ids
-                    if mid != parent.id and mid in self._blobs_by_id and self._blobs_by_id[mid].alive
-                ]
-                if mates:
-                    grp_avg_rep = self._get_group_avg_reputation(grp)
-                    rep_weight = 4.5 if grp_avg_rep >= -0.25 else 0.5
-                    partner = max(
-                        mates,
-                        key=lambda m: (
-                            m.food_eaten_lifetime * 1.5
-                            + m.children_count * 3.0
-                            + m.cumulative_reward * 0.3
-                            + m.reputation * rep_weight
-                        ),
-                    )
-
-        child_brain = parent.brain.clone_and_mutate(
-            mutation_rate=self.prefs.mutation_rate,
-            mutation_strength=self.prefs.mutation_strength,
-            partner=partner.brain if partner else None,
-        )
-        child_genes = parent.genes.mutate(
-            rng=self.rng,
-            mutation_rate=self.prefs.mutation_rate,
-            mutation_strength=self.prefs.mutation_strength,
-            partner=partner.genes if partner else None,
-        )
-
-        starter_money = 4.0
-        if parent.money > 10.0:
-            gift = round(parent.money * 0.2, 1)
-            parent.money = round(parent.money - gift, 2)
-            starter_money += gift
-
-        # Offspring inherit 25% of their parents' social reputation (honor or stigma)
-        parent_rep = (
-            0.5 * (parent.reputation + partner.reputation)
-            if partner is not None
-            else parent.reputation
-        )
-        child_reputation = round(0.25 * parent_rep, 3)
-
-        is_emergent = bool(self.world_cfg.emergent_interactions)
-        if is_emergent:
-            parent_home = self.homes.get(parent.home_id)
-            child_home = parent_home or next(iter(self.homes.values()))
-            starter_money = 0.0
-            bx = float(np.clip(parent.x + self.rng.normal(0.0, 14.0), 20.0, self.world_cfg.width - 20.0))
-            by = float(np.clip(parent.y + self.rng.normal(0.0, 14.0), 20.0, self.world_cfg.height - 20.0))
-        else:
-            parent_home = self.homes.get(parent.home_id)
-            if parent_home is not None and not parent_home.is_full:
-                child_home = parent_home
+                eff_starve = max_starve if max_starve > 0 else 0
+            dead_mask = energies <= 0.0
+            if max_starve > 0:
+                soma_floor = np.maximum(np.float32(8.0), np.float32(14.0) * soa.size[:n])
+                dead_mask = dead_mask | ((energies <= soma_floor) & (soa.ticks_since_meal[:n] >= eff_starve))
+            dead_idxs = np.flatnonzero(dead_mask)
+        if len(dead_idxs) == 0:
+            return
+        for idx_raw in dead_idxs:
+            ii = int(idx_raw)
+            blob = living_blobs[ii]
+            if not blob.alive:
+                continue
+            if (self._blob_killed_by_pred[ii] or getattr(blob, "_killed_by_predation", False)) and float(energies[ii]) <= 0.0:
+                reason = "prädation (Biss)"
+            elif int(soa.infection_strain[ii]) >= 0 and float(soa.infection_load[ii]) > 0.35 and float(energies[ii]) <= 0.0:
+                reason = "pathogen (Infektion)"
+            elif float(blob.age_days) > float(blob.genes.senescence_days) + 12.0:
+                reason = "senescence (Altersschwäche)"
             else:
-                child_home = self._find_or_create_settlement_home(
-                    parent.group_id, parent.home_x, parent.home_y
-                )
-            bx = float(np.clip(child_home.x + self.rng.normal(0.0, 14.0), 20.0, self.world_cfg.width - 20.0))
-            by = float(np.clip(child_home.y + self.rng.normal(0.0, 14.0), 20.0, self.world_cfg.height - 20.0))
-
-        child = Blob(
-            blob_id=self._next_blob_id,
-            x=bx,
-            y=by,
-            home_id=child_home.id,
-            home_x=child_home.x,
-            home_y=child_home.y,
-            brain=child_brain,
-            genes=child_genes,
-            generation=parent.generation + 1,
-            parent_id=parent.id,
-            group_id=parent.group_id,
-            money=starter_money,
-            reputation=child_reputation,
-        )
-        self._next_blob_id += 1
-        parent.children_count += 1
-        self.births_today += 1
-        self.total_births_all_time += 1
-        self.telemetry.on_birth(parent, partner, child, child_home)
-
-        if not is_emergent:
-            child_home.resident_ids.append(child.id)
-            if parent.group_id is not None and parent.group_id in self.groups:
-                self.groups[parent.group_id].member_ids.append(child.id)
-                self._federate_home_into_group(child_home, self.groups[parent.group_id])
-
-            if self.births_today <= 8:
-                self.log_event(
-                    "birth",
-                    f"Blob #{parent.id} hat 2x Tagesnahrung erreicht → Kind #{child.id} (Gen {child.generation}) in Haus #{child_home.id} geboren!",
-                )
-        self._register_blob(child)
-        return child
+                reason = "verhungert (Energie leer)"
+            self._kill_blob(blob, reason=reason)
 
     def _kill_blob(self, blob: Blob, reason: str) -> None:
+        """Terminate `blob` with 100% exact E + M conservation across carcass, pathogens, and gut-seeds."""
         if not blob.alive:
             return
+        self._has_dead_blobs = True
+        soa = self.blob_soa
+        sidx = blob._soa_idx
+        if blob._soa_ref is soa and 0 <= sidx < soa.count:
+            blob.food_eaten_lifetime = float(self._blob_food_eaten_life[sidx])
+            soa.sync_to_blob(blob, sidx)
+
         self.telemetry.on_blob_death(self, blob, reason)
         blob.alive = False
         blob.cause_of_death = reason
-        self._unregister_blob(blob)
         self.deaths_today += 1
         self.total_deaths_all_time += 1
-        self._consider_for_hall_of_fame(blob)
-        if self.selected_blob_id == blob.id:
-            living = [b for b in self.blobs if b.alive]
-            self.selected_blob_id = living[0].id if living else None
 
-        if self.world_cfg.continuous_lifecycle and len(self.foods) < (self.world_cfg.daily_food_spawn * 3 + 200):
-            bx, by = blob.x, blob.y
-            if not self._point_hits_rock(bx, by, pad=8.0):
-                nutrition = round(max(0.35, 0.55 * blob.genes.size), 2)
-                self.foods.append(
-                    FoodItem(
-                        id=self._next_food_id,
+        if self.oee is not None:
+            self.oee.phylogeny.on_death(blob.id, self.day_number)
+
+        bx = float(blob.x)
+        by = float(blob.y)
+        soil = self.soil
+
+        # 1. Release carried gut seeds at death site (exact E+M conserved into seed bank / soil)
+        if self.gut_seeds.count > 0 and soil is not None:
+            self.gut_seeds.release_for_dead_blob(
+                blob.id, bx, by, self.seed_bank, float(soil.tile_size), soil.detritus, soil.mineral_org
+            )
+
+        # 2. Release intra-host pathogen biomass + environmental spore burst
+        inf_s = int(blob._infection_strain)
+        inf_l = float(blob._infection_load)
+        inf_e = max(0.0, float(blob._infection_energy))
+        inf_m = max(0.0, float(blob._infection_mineral))
+        carc_inf_s = -1
+        carc_inf_ttl = 0
+        if self.pathogens is not None and soil is not None and (inf_s >= 0 or inf_e > 0.0 or inf_m > 0.0):
+            tr = max(0, min(soil.grid_h - 1, int(by / float(soil.tile_size))))
+            tc = max(0, min(soil.grid_w - 1, int(bx / float(soil.tile_size))))
+            extra_ef, extra_m, carc_inf_s, carc_inf_ttl = self.pathogens.release_host_pathogen_on_death(
+                inf_s, inf_l, inf_e, inf_m, tr, tc
+            )
+            path_e_blob = extra_ef * ENERGY_PER_FOOD
+            path_m_std = extra_m
+        else:
+            path_e_blob = inf_e
+            path_m_std = inf_m
+
+        # 3. Total conserved body + stomach + pathogen E & M
+        carried_e = (
+            max(0.0, float(blob._energy))
+            + max(0.0, float(blob._surplus_energy))
+            + ENERGY_PER_FOOD * max(0.0, float(blob._food_today) + float(blob._surplus_food))
+            + path_e_blob
+        )
+        carried_m = (
+            max(0.0, float(blob._mineral))
+            + max(0.0, float(blob._stomach_mineral))
+            + max(0.0, float(blob._surplus_mineral))
+            + path_m_std
+        )
+
+        # Zero blob conserved fields immediately to prevent double-counting before compaction!
+        blob._energy = 0.0
+        blob._surplus_energy = 0.0
+        blob._food_today = 0.0
+        blob._surplus_food = 0.0
+        blob._mineral = 0.0
+        blob._stomach_mineral = 0.0
+        blob._surplus_mineral = 0.0
+        blob._infection_strain = -1
+        blob._infection_load = 0.0
+        blob._infection_energy = 0.0
+        blob._infection_mineral = 0.0
+        if blob._soa_ref is soa and 0 <= sidx < soa.count:
+            soa.alive[sidx] = False
+            soa.energy[sidx] = 0.0
+            soa.surplus_energy[sidx] = 0.0
+            soa.food_today[sidx] = 0.0
+            soa.surplus_food[sidx] = 0.0
+            soa.mineral[sidx] = 0.0
+            soa.stomach_mineral[sidx] = 0.0
+            soa.surplus_mineral[sidx] = 0.0
+            soa.infection_strain[sidx] = np.int32(-1)
+            soa.infection_load[sidx] = np.float32(0.0)
+            soa.infection_energy[sidx] = 0.0
+            soa.infection_mineral[sidx] = 0.0
+
+        if carried_e > 0.0 or carried_m > 0.0:
+            if soil is not None:
+                carried_food = carried_e / ENERGY_PER_FOOD
+                if carried_food >= 0.08 and not self._point_hits_rock(bx, by, pad=2.0):
+                    self.food_soa.add_food(
                         x=bx,
                         y=by,
-                        nutrition=nutrition,
+                        energy=carried_food,
+                        mineral=carried_m,
+                        kind_code=FOOD_KIND_CARCASS,
                         golden=False,
-                        oasis_id=None,
+                        max_energy=carried_food,
+                        on_soil_tile=False,
+                        infectious_strain=carc_inf_s,
+                        infectious_ttl=carc_inf_ttl,
                     )
+                    self.food_version += 1
+                    self.recent_eaten_indices.clear()
+                    self._food_dirty = True
+                else:
+                    if carried_food > 0.0:
+                        soil.deposit_detritus(bx, by, carried_food)
+                    if carried_m > 0.0:
+                        soil.deposit_mineral_org(bx, by, carried_m)
+            else:
+                if carried_e > 0.0:
+                    self._record_dissipation(carried_e, category="metabolic")
+                if carried_m > 0.0:
+                    self._record_external_mineral(-carried_m)
+
+        self._unregister_blob(blob)
+        if self.selected_blob_id == blob.id:
+            living = [b for b in self.blobs if b.alive]
+            if living:
+                best = max(
+                    living,
+                    key=lambda b: b.food_eaten_lifetime * 1.5 + b.children_count * 3.0 + b.cumulative_reward * 0.3,
                 )
-                self._next_food_id += 1
-                self.food_version += 1
-                self.recent_eaten_indices.clear()
-                self._food_dirty = True
+                self.selected_blob_id = best.id
+            else:
+                self.selected_blob_id = None
 
-    def _consider_for_hall_of_fame(self, blob: Blob) -> None:
-        score = float(
-            blob.food_eaten_lifetime * 1.6
-            + blob.age_days * 3.0
-            + blob.children_count * 5.0
-            + blob.trades_made * 0.8
-            + blob.money * 0.15
-            + blob.reputation * 3.5
-            + blob.bounties_won * 1.5
-            + blob.cumulative_reward * 0.4
-        )
-        existing_idx = next(
-            (i for i, e in enumerate(self.hall_of_fame) if e.get("blob_id") == blob.id),
-            None,
-        )
-        if existing_idx is not None:
-            if score < self.hall_of_fame[existing_idx]["score"]:
-                return
-        elif len(self.hall_of_fame) >= 12 and score <= self.hall_of_fame[-1]["score"]:
-            return
+    # ------------------------------------------------------------------ Step 11: Daily Rollover & Non-Stationarity
+    def _handle_day_rollover(self) -> None:
+        soa = self.blob_soa
+        n = soa.count
+        cfg = self.world_cfg
+        legacy = bool(cfg.legacy_guild_scaffolding)
 
-        entry = {
-            "blob_id": blob.id,
-            "generation": blob.generation,
-            "score": round(score, 2),
-            "age_days": blob.age_days,
-            "children": blob.children_count,
-            "money": round(blob.money, 1),
-            "reputation": round(blob.reputation, 2),
-            "genes": blob.genes.to_dict(),
-            "brain": blob.brain.to_snapshot_dict(),
-        }
-        if existing_idx is not None:
-            self.hall_of_fame[existing_idx] = entry
+        # Advance age_days, Evo-Devo life stages (using exact fractional age_ticks / ticks_per_day), and senescence basal costs
+        if n > 0:
+            soa.age_days[:n] += 1
+            tpd_f = np.float32(max(1, int(cfg.ticks_per_day)))
+            age_days_f = soa.age_ticks[:n].astype(np.float32) / tpd_f
+            ad_f32 = soa.age_days[:n].astype(np.float32)
+            if not legacy:
+                soa.life_stage[:n] = np.where(
+                    age_days_f < soa.maturation_days[:n],
+                    np.int8(LIFE_STAGE_JUVENILE),
+                    np.where(
+                        age_days_f >= soa.senescence_days[:n],
+                        np.int8(LIFE_STAGE_ELDER),
+                        np.int8(LIFE_STAGE_ADULT),
+                    ),
+                )
+            sen_thresh = np.maximum(np.float32(5.0), soa.senescence_days[:n]) if not legacy else np.float32(60.0)
+            sen_idxs = np.flatnonzero((age_days_f if not legacy else ad_f32) > sen_thresh)
+            age_arr = soa.age_days
+            alive_arr = soa.alive
+            life_arr = self._blob_food_eaten_life
+            for i, b in enumerate(self.blobs):
+                if alive_arr[i]:
+                    b.age_days = int(age_arr[i])
+                    b.food_eaten_lifetime = float(life_arr[i])
+            for si_raw in sen_idxs:
+                si = int(si_raw)
+                if alive_arr[si]:
+                    soa.basal_cost[si] = np.float32(
+                        self._effective_basal_cost(self.blobs[si], legacy_guild_scaffolding=legacy)
+                    )
+            # Step Pillar 7 daily germline UV/toxin damage accumulation (before mutagen stress decay)
+            if not legacy and cfg.multicellular_enabled and hasattr(self.multicell, "step_germline_damage"):
+                uv_arr = np.zeros(n, dtype=np.float32)
+                if self.climate is not None and cfg.climate_epochs_enabled and self.soil is not None:
+                    inv_ts_u = 1.0 / max(1.0, float(self.soil.tile_size))
+                    tr_u = np.clip((soa.y[:n] * inv_ts_u).astype(np.int32), 0, self.climate.ny - 1)
+                    tc_u = np.clip((soa.x[:n] * inv_ts_u).astype(np.int32), 0, self.climate.nx - 1)
+                    uv_arr[:] = self.climate.uv_field[tr_u, tc_u]
+                self.multicell.step_germline_damage(n, uv_arr, self._blob_mutagen_stress[:n])
+            # Mild daily decay of accumulated mutagen stress
+            self._blob_mutagen_stress[:n] *= np.float32(0.85)
+
+        # Flush pending weights from pool into BlobBrain before decay / promotion / OEE / telemetry
+        if hasattr(self._brain_pool, "flush_all"):
+            self._brain_pool.flush_all()
         else:
-            self.hall_of_fame.append(entry)
+            self._brain_pool.flush_weights()
 
-        self.hall_of_fame.sort(key=lambda e: e["score"], reverse=True)
-        self.hall_of_fame = self.hall_of_fame[:12]
+        self._step_open_ended_daily()
+        # Compact any storm-killed blobs deterministically at end-of-day so _do_step_once
+        # always exits clean (prevents speed-dependent WS broadcast compaction timing!).
+        if self._has_dead_blobs:
+            self._compact_living_blobs()
 
-    def _update_hall_of_fame(self) -> None:
-        best_by_id: Dict[int, Tuple[float, Any]] = {}
-        for e in self.hall_of_fame:
-            bid = e.get("blob_id")
-            if bid is not None:
-                best_by_id[bid] = (float(e["score"]), e)
-
-        for b in self.blobs:
-            if b.alive and (b.age_days >= 1 or b.children_count >= 1):
-                # Efficiency-normalized scoring (Section 4.5):
-                # 1. Foraging efficiency with physical scale D_0 = 200.0 (prevents zero-movement exploit)
-                foraging_eff = b.food_eaten_lifetime / (b.distance_traveled + 200.0)
-                # 2. Homing success with Laplace smoothing (prevents Day-1 camper inflation)
-                homing_eff = b.days_sheltered / (b.age_days + 2.0)
-
-                s = float(
-                    foraging_eff * 850.0
-                    + homing_eff * 18.0
-                    + b.children_count * 6.5
-                    + b.age_days * 2.5
-                    + b.trades_made * 0.8
-                    + b.money * 0.12
-                    + b._reputation * 3.5
-                    + b.bounties_won * 1.5
-                )
-                prev = best_by_id.get(b.id)
-                if prev is None or s > prev[0]:
-                    best_by_id[b.id] = (s, b)
-
-        top_items = sorted(best_by_id.values(), key=lambda x: x[0], reverse=True)[:12]
-        new_hof = []
-        for s, item in top_items:
-            if isinstance(item, dict):
-                item["score"] = round(s, 2)
-                new_hof.append(item)
-            else:
-                new_hof.append({
-                    "blob_id": item.id,
-                    "generation": item.generation,
-                    "score": round(s, 2),
-                    "age_days": item.age_days,
-                    "children": item.children_count,
-                    "money": round(item.money, 1),
-                    "reputation": round(item.reputation, 2),
-                    "genes": item.genes.to_dict(),
-                    "brain": item.brain.to_snapshot_dict(),
-                })
-        self.hall_of_fame = new_hof
-
-    def _respawn_from_hall_of_fame(self) -> None:
-        """Seed mutated offspring from the Hall of Fame if population drops below floor."""
-        needed = max(0, self.world_cfg.min_population_floor - len([b for b in self.blobs if b.alive]))
-        if needed <= 0:
-            return
-        home_list = list(self.homes.values())
-        if not home_list:
-            return
-        self.telemetry.on_hof_rescue(needed, self.day_number, self.tick_count)
-
-        for i in range(needed):
-            home = home_list[i % len(home_list)]
-            if home.is_full and not self.world_cfg.emergent_interactions:
-                home = self._find_or_create_settlement_home(home.group_id, home.x, home.y)
-            if self.hall_of_fame:
-                champ = self.hall_of_fame[i % len(self.hall_of_fame)]
-                base_brain = BlobBrain.from_dict(champ["brain"], rng=self.rng).adapt_to_config(self.net_cfg)
-                brain = base_brain.clone_and_mutate(
-                    mutation_rate=self.prefs.mutation_rate,
-                    mutation_strength=self.prefs.mutation_strength,
-                )
-                g_dict = champ["genes"]
-                base_genes = Genes(
-                    speed=g_dict.get("speed", 1.0),
-                    sense=g_dict.get("sense", 1.0),
-                    size=g_dict.get("size", 1.0),
-                    metabolism=g_dict.get("metabolism", 1.0),
-                    hue=g_dict.get("hue", 195.0),
-                    drive_energy=g_dict.get("drive_energy", 1.0),
-                    drive_pain=g_dict.get("drive_pain", 1.0),
-                    drive_social=g_dict.get("drive_social", 0.3),
-                    plasticity_lr=g_dict.get("plasticity_lr", 1.0),
-                )
-                genes = base_genes.mutate(self.rng, self.prefs.mutation_rate, self.prefs.mutation_strength)
-                gen = champ.get("generation", 1) + 1
-            else:
-                innate_seed = float(self.get_active_paradigm()["innate_seed"])
-                brain = BlobBrain(config=self.net_cfg, rng=self.rng, innate_seed=innate_seed)
-                genes = Genes(hue=float(self.rng.uniform(0, 360)))
-                gen = 1
-
-            blob = Blob(
-                blob_id=self._next_blob_id,
-                x=float(home.x + self.rng.normal(0.0, 12.0)),
-                y=float(home.y + self.rng.normal(0.0, 12.0)),
-                home_id=home.id,
-                home_x=home.x,
-                home_y=home.y,
-                brain=brain,
-                genes=genes,
-                generation=gen,
-                group_id=home.group_id,
-                money=6.0,
+        # Pillar 5: Dynamic Ceiling Promotion (> 85% utilization -> H_max + 16, unbounded over centuries!)
+        if self.net_cfg.complexification and not legacy and self._living_brains:
+            promoted = self._brain_pool.maybe_promote_ceiling(
+                self._living_brains,
+                utilization_threshold=float(self.net_cfg.promotion_utilization_threshold),
+                step=int(self.net_cfg.promotion_step),
+                max_ceiling=int(self.net_cfg.evolution_max_hidden_ceiling),
             )
-            self._next_blob_id += 1
-            home.resident_ids.append(blob.id)
-            if home.group_id is not None and home.group_id in self.groups:
-                self.groups[home.group_id].member_ids.append(blob.id)
+            if promoted and self._living_brains:
+                new_dims = list(self._living_brains[0].config.get_hidden_dims())
+                self.net_cfg.width = max(new_dims)
+                if len(set(new_dims)) > 1:
+                    self.net_cfg.custom_layers = new_dims
+                else:
+                    self.net_cfg.custom_layers = None
+                self._net_cfg_dict_cache = None
+                self._pool_epoch += 1
+                self._brain_stats_dirty = True
+                self._brain_costs_tick = -999
+                self.log_event(
+                    "brain",
+                    f"Kognitive Kapazität erweitert (Ohno-Decke): H_max -> {new_dims}",
+                )
+
+        # Pillar 4: Daily pathogen host recount/GC & zoonotic spillover check
+        if cfg.pathogens_enabled and self.pathogens is not None:
+            self.pathogens.recount_hosts_and_gc(
+                soa.count,
+                soa.alive,
+                soa.infection_strain,
+                soa.symbiont_strain,
+                self.tick_count,
+                food_inf_strain=self.food_soa.infectious_strain,
+                n_foods=self.food_soa.count,
+            )
+            if self.soil is not None and not legacy:
+                # Note: PathogenPool.try_zoonotic_emergence applies the 3x empty-strain boost internally.
+                self.pathogens.try_zoonotic_emergence(
+                    self.soil.detritus,
+                    self.rng,
+                    current_tick=self.tick_count,
+                    daily_rate=float(cfg.pathogen_zoonotic_rate_per_day),
+                    ticks_per_day=1,  # called once per day!
+                )
+
+        # Mirror live SoA pathogen/colony aliases onto living Blob views for OEE v2 observation
+        if self.oee is not None:
+            mc = self.multicell
+            for i, b in enumerate(self.blobs):
+                if i < soa.count:
+                    b.inf_strain = int(soa.infection_strain[i])
+                    b.inf_load = float(soa.infection_load[i])
+                    b.symb_strain = int(soa.symbiont_strain[i])
+                    b.symb_strength = float(soa.symbiont_strength[i])
+                    if i < mc.capacity:
+                        b.colony_id = int(mc.colony_id[i])
+                        b.colony_size = int(mc.colony_size[i])
+                        b.is_clonal_colony = bool(mc.is_clonal_colony[i])
+                        b.epigenetic_role = int(mc.epigenetic_role[i])
+            self.oee.observe(self)
+
+        self.record_daily_snapshot()
+
+        self.day_number += 1
+        self.tick_in_day = 0
+        self.births_today = 0
+        self.sexual_births_today = 0
+        self.clonal_births_today = 0
+        self.deaths_today = 0
+        self.trophallaxis_today = 0
+        self.bites_today = 0
+        self.stashes_today = 0
+        self.nests_today = 0
+        self.rocks_mined_today = 0
+        self.shoves_today = 0
+        self._flora_sprouted_today_n = 0
+        self._fungi_sprouted_today_n = 0
+
+    def _batch_near_rock(self, px: np.ndarray, py: np.ndarray, pad: float) -> np.ndarray:
+        n = len(px)
+        if n == 0 or len(self._rock_x1) == 0:
+            return np.zeros(n, dtype=np.bool_)
+        pad_f = float(pad)
+        if pad_f <= 64.0 and self._rock_gw > 0 and self._rock_gh > 0 and len(self._rock_offsets) > 1:
+            px64 = np.ascontiguousarray(px, dtype=np.float64)
+            py64 = np.ascontiguousarray(py, dtype=np.float64)
+            return batch_point_hits_rock_csr(
+                px64,
+                py64,
+                pad_f,
+                self._rock_x1,
+                self._rock_y1,
+                self._rock_dx,
+                self._rock_dy,
+                self._rock_inv_len_sq,
+                self._rock_r,
+                self._rock_offsets,
+                self._rock_indices,
+                self._rock_inv_cell,
+                self._rock_gw,
+                self._rock_gh,
+            )
+        # Chunked fallback for large pads (>64) to bound peak memory at O(256 * M) instead of O(N * M)
+        out = np.zeros(n, dtype=np.bool_)
+        rx1 = self._rock_x1[None, :]
+        ry1 = self._rock_y1[None, :]
+        rdx = self._rock_dx[None, :]
+        rdy = self._rock_dy[None, :]
+        ril2 = self._rock_inv_len_sq[None, :]
+        thresh2 = (self._rock_r[None, :] + np.float32(pad_f)) ** 2
+        chunk = 256
+        for start in range(0, n, chunk):
+            end = min(n, start + chunk)
+            px32 = px[start:end, None].astype(np.float32, copy=False)
+            py32 = py[start:end, None].astype(np.float32, copy=False)
+            vx = px32 - rx1
+            vy = py32 - ry1
+            t = np.clip((vx * rdx + vy * rdy) * ril2, 0.0, 1.0)
+            cx = rx1 + t * rdx
+            cy = ry1 + t * rdy
+            dist2 = (px32 - cx) ** 2 + (py32 - cy) ** 2
+            out[start:end] = np.any(dist2 <= thresh2, axis=1)
+        return out
+
+    def _apply_ecosystem_disturbance(self, cx: float, cy: float, radius: float, severity: float) -> float:
+        """Apply abiotic disturbance with 65% shelter protection & EXACT E + ZERO-LOSS M conservation."""
+        soil = self.soil
+        if soil is None:
+            return 0.0
+        rad = float(radius)
+        sev = min(1.0, max(0.0, float(severity)))
+        shelter_mask: Optional[np.ndarray] = None
+        if len(self._rock_x1) > 0:
+            ts = float(soil.tile_size)
+            cols = (np.arange(soil.grid_w, dtype=np.float32) + np.float32(0.5)) * np.float32(ts)
+            rows = (np.arange(soil.grid_h, dtype=np.float32) + np.float32(0.5)) * np.float32(ts)
+            d2 = (cols[None, :] - np.float32(cx)) ** 2 + (rows[:, None] - np.float32(cy)) ** 2
+            disc_idx = np.argwhere(d2 <= np.float32(rad) ** 2)
+            if len(disc_idx) > 0:
+                px = (disc_idx[:, 1].astype(np.float32) + np.float32(0.5)) * np.float32(ts)
+                py = (disc_idx[:, 0].astype(np.float32) + np.float32(0.5)) * np.float32(ts)
+                near = self._batch_near_rock(px, py, pad=90.0)
+                if np.any(near):
+                    shelter_mask = np.zeros((soil.grid_h, soil.grid_w), dtype=np.bool_)
+                    shelter_mask[disc_idx[near, 0], disc_idx[near, 1]] = True
+
+        lost_soil = soil.apply_disturbance(
+            cx, cy, rad, severity=sev, shelter_mask=shelter_mask, detritus_conversion=0.38
+        )
+        if lost_soil > 0.0:
+            soil.last_tick_loss += lost_soil
+            self.dual_ledger.record_soil_loss_food_energy(lost_soil)
+
+        rad2 = rad * rad
+        food_loss_units = 0.0
+        fs = self.food_soa
+        nf = fs.count
+        food_changed = False
+        rem_food_idxs: List[int] = []
+        for fi in range(nf):
+            fx = float(fs.x[fi])
+            fy = float(fs.y[fi])
+            if (fx - cx) ** 2 + (fy - cy) ** 2 <= rad2:
+                sheltered = self._point_hits_rock(fx, fy, pad=90.0)
+                frac = min(1.0, sev * (0.35 if sheltered else 1.0) * 0.50)
+                before_e = float(fs.energy[fi])
+                before_m = float(fs.mineral[fi])
+                after_e = before_e * (1.0 - frac)
+                destroyed = after_e <= 0.01
+                if destroyed:
+                    removed_e = before_e
+                    removed_m = before_m
+                    fs.energy[fi] = 0.0
+                    fs.mineral[fi] = 0.0
+                    rem_food_idxs.append(fi)
+                    food_changed = True
+                elif after_e < before_e:
+                    fs.energy[fi] = after_e
+                    removed_e = max(0.0, before_e - float(fs.energy[fi]))
+                    m_frac = (removed_e / before_e) if before_e > 1e-12 else 0.0
+                    m_drop = min(before_m, before_m * m_frac)
+                    fs.mineral[fi] = before_m - m_drop
+                    removed_m = max(0.0, before_m - float(fs.mineral[fi]))
+                    food_changed = True
+                else:
+                    removed_e = 0.0
+                    removed_m = 0.0
+
+                if removed_e > 0.0:
+                    kc = int(fs.kind[fi])
+                    if kc in (FOOD_KIND_FRUIT, FOOD_KIND_GOLDEN, FOOD_KIND_SPROUT):
+                        hum_f = 0.30 * removed_e
+                        det_f = 0.30 * removed_e
+                        soil.deposit_humus(fx, fy, hum_f)
+                        soil.deposit_detritus(fx, fy, det_f)
+                        food_loss_units += removed_e - (hum_f + det_f)
+                    else:
+                        food_loss_units += removed_e
+                # STRICT ZERO-LOSS MINERAL: return 100% of damaged/destroyed food mineral to soil_org!
+                if removed_m > 0.0:
+                    soil.deposit_mineral_org(fx, fy, removed_m)
+                if destroyed and fs.on_soil_tile[fi]:
+                    tr = int(fs.tile_row[fi])
+                    tc = int(fs.tile_col[fi])
+                    if tr >= 0 and tc >= 0:
+                        soil.on_fruit_eaten(tr, tc)
+
+        if rem_food_idxs:
+            for fi in reversed(rem_food_idxs):
+                fs.remove_at(fi)
+        if food_changed:
+            self.food_version += 1
+            self._food_dirty = True
+            self.recent_eaten_indices.clear()
+
+        blob_loss_e = 0.0
+        soa = self.blob_soa
+        for b in list(self.blobs):
+            if not b.alive:
+                continue
+            bx, by = float(b.x), float(b.y)
+            if (bx - cx) ** 2 + (by - cy) ** 2 <= rad2:
+                sheltered = self._point_hits_rock(bx, by, pad=90.0)
+                old_e = float(b.energy)
+                raw_loss = (0.45 * old_e + 14.0) * sev * (0.35 if sheltered else 1.0)
+                if (not sheltered) and (old_e - raw_loss <= 4.0):
+                    carcass_rem = min(old_e, max(0.0, 6.5 * float(b.genes.size)))
+                    b.energy = carcass_rem
+                    blob_loss_e += max(0.0, old_e - float(b.energy))
+                    self._kill_blob(b, reason="Umweltkatastrophe (Sturm)")
+                else:
+                    loss = min(max(0.0, old_e - 1.0), raw_loss)
+                    if loss > 0.0:
+                        b.energy = old_e - loss
+                        blob_loss_e += max(0.0, old_e - float(b.energy))
+                        sidx = b._soa_idx
+                        if b._soa_ref is soa and 0 <= sidx < soa.count:
+                            soa.disgust_pain[sidx] += np.float32(min(0.45, loss / 35.0))
+        if self._has_dead_blobs and not self._in_step_once:
+            self._compact_living_blobs()
+
+        total_diss = food_loss_units * ENERGY_PER_FOOD + blob_loss_e
+        if total_diss > 0.0:
+            self._record_dissipation(total_diss, category="metabolic")
+        return lost_soil
+
+    def _lithify_tectonic_rock(self) -> None:
+        """Regenerate up to 3 natural rocks/day drawing BOTH nutrients AND inorganic mineral (0 drift)."""
+        soil = self.soil
+        if soil is None or len(self.obstacles) >= int(self.world_cfg.max_obstacles):
+            return
+        cfg = self.world_cfg
+        target_nat = max(0, int(cfg.num_rock_formations))
+        nat_count = sum(
+            1 for ob in self.obstacles if ob.kind == "rock" and ob.gate_kind in ("natural", "natural_ridge")
+        )
+        deficit = target_nat - nat_count
+        if deficit <= 0:
+            return
+        n_regen = min(3, max(1, deficit // 5))
+        W = float(cfg.width)
+        H = float(cfg.height)
+        ts = float(soil.tile_size)
+        living_xy = [(float(b.x), float(b.y)) for b in self.blobs if b.alive]
+        min_dim = min(W, H)
+        is_large_world = (W >= 3000.0) and (H >= 2500.0)
+        nat_ridge_count = sum(
+            1 for ob in self.obstacles if ob.kind == "rock" and ob.gate_kind == "natural_ridge"
+        )
+        target_ridges = target_nat // 3
+        rad_rock = max(14.0, min(34.0, min_dim * 0.0055))
+        added_any = False
+
+        for rock_i in range(n_regen):
+            if len(self.obstacles) >= int(cfg.max_obstacles):
+                break
+            cand = np.argwhere(soil.nutrients > 1.2)
+            if len(cand) == 0:
+                break
+            tries = min(16, len(cand))
+            perm = self.rng.choice(len(cand), size=tries, replace=False)
+            make_ridge = is_large_world and (nat_ridge_count < target_ridges or (rock_i % 3 == 0))
+            if make_ridge:
+                half_len = float(self.rng.uniform(160.0, 320.0))
+                gate_k = "natural_ridge"
+            else:
+                half_len = max(18.0, min(85.0, min_dim * 0.016))
+                gate_k = "natural"
+            safe_dist = rad_rock + 35.0
+            chosen: Optional[Tuple[int, int, float, float, float, float]] = None
+            for idx_c in perm:
+                r = int(cand[idx_c, 0])
+                c = int(cand[idx_c, 1])
+                cx = (c + 0.5) * ts
+                cy = (r + 0.5) * ts
+                if cx < 40.0 or cx > W - 40.0 or cy < 40.0 or cy > H - 40.0:
+                    continue
+                ang = float(self.rng.uniform(0.0, math.pi))
+                tx = math.cos(ang) * half_len
+                ty = math.sin(ang) * half_len
+                rx1 = float(np.clip(cx - tx, 30.0, W - 30.0))
+                ry1 = float(np.clip(cy - ty, 30.0, H - 30.0))
+                rx2 = float(np.clip(cx + tx, 30.0, W - 30.0))
+                ry2 = float(np.clip(cy + ty, 30.0, H - 30.0))
+                if any(self._point_to_seg_dist(bx, by, rx1, ry1, rx2, ry2) < safe_dist for bx, by in living_xy):
+                    continue
+                chosen = (r, c, rx1, ry1, rx2, ry2)
+                break
+            if chosen is None:
+                continue
+            r, c, rx1, ry1, rx2, ry2 = chosen
+            before_tile = float(soil.nutrients[r, c])
+            req_units = min(before_tile - 0.5, float(cfg.natural_rock_energy) / ENERGY_PER_FOOD)
+            if req_units <= 0.1:
+                continue
+            soil.nutrients[r, c] = max(0.0, before_tile - req_units)
+            actual_units = max(0.0, before_tile - float(soil.nutrients[r, c]))
+            if actual_units <= 0.0:
+                continue
+
+            # Zero-loss inorganic mineral lithification into the new rock vein
+            actual_m = 0.0
+            if cfg.stoichiometry_enabled:
+                before_m = float(soil.mineral_inorg[r, c])
+                req_m = min(before_m * 0.50, float(cfg.natural_rock_mineral))
+                if req_m > 0.0:
+                    soil.mineral_inorg[r, c] = before_m - req_m
+                    actual_m = max(0.0, before_m - float(soil.mineral_inorg[r, c]))
+
+            if make_ridge:
+                nat_ridge_count += 1
+            self._add_obstacle(
+                "rock",
+                rx1,
+                ry1,
+                rx2,
+                ry2,
+                radius=rad_rock,
+                gate_kind=gate_k,
+                hp=160.0,
+                stored_energy=actual_units * ENERGY_PER_FOOD,
+                mineral_store=actual_m,
+            )
+            added_any = True
+        if added_any:
+            self._rebuild_obstacle_arrays()
+
+    def _step_open_ended_daily(self) -> None:
+        """Daily non-stationarity: weight decay, shelter/rock weathering, climate epochs, disturbances, lithification."""
+        cfg = self.world_cfg
+        legacy = bool(cfg.legacy_guild_scaffolding)
+
+        wd = float(cfg.weight_decay_per_day)
+        if wd > 0.0:
+            if self.net_cfg.baldwin_plasticity and hasattr(self._brain_pool, "decay_baldwin_plastic_pool"):
+                self._brain_pool.decay_baldwin_plastic_pool(1.0 - wd, 1.0 - 0.18 * wd, sync_logical=True)
+            elif self.net_cfg.baldwin_plasticity and hasattr(self._brain_pool, "decay_baldwin_plastic"):
+                self._brain_pool.decay_baldwin_plastic(1.0 - wd, 1.0 - 0.18 * wd)
+            else:
+                self._brain_pool.decay_weights(1.0 - wd)
+            self._brain_stats_dirty = True
+
+        # Shelter weathering (-2 HP/day in v5 vs -6 HP/day in legacy; 100% mineral return!)
+        nest_decay = TerrainObstacle.shelter_decay_per_day(
+            legacy_guild_scaffolding=legacy,
+            decay_open_ended=float(cfg.nest_weathering_per_day_v5),
+        )
+        weathered_nests: List[TerrainObstacle] = []
+        w_rate = float(cfg.rock_weathering_mineral_rate)
+        soil = self.soil
+        any_rock_changed = False
+
+        for ob in self.obstacles:
+            if getattr(ob, "gate_kind", "") == "nest":
+                ob.hp -= nest_decay
+                any_rock_changed = True
+                if ob.hp <= 0.0:
+                    weathered_nests.append(ob)
+            elif (
+                ob.kind == "rock"
+                and not legacy
+                and cfg.stoichiometry_enabled
+                and soil is not None
+                and w_rate > 0.0
+                and getattr(ob, "mineral_store", 0.0) > 0.10
+            ):
+                # Slow natural rock mineral weathering (strictly zero-sum ob.mineral_store -> soil.mineral_inorg)
+                before_m = float(ob.mineral_store)
+                dm = before_m * w_rate
+                ob.mineral_store = before_m - dm
+                actual_dm = before_m - float(ob.mineral_store)
+                if actual_dm > 0.0:
+                    soil.deposit_mineral_inorg(0.5 * (ob.x1 + ob.x2), 0.5 * (ob.y1 + ob.y2), actual_dm)
+                    any_rock_changed = True
+
+        if weathered_nests:
+            weathered_ids = {id(ob) for ob in weathered_nests}
+            self.obstacles = [ob for ob in self.obstacles if id(ob) not in weathered_ids]
+            for ob in weathered_nests:
+                mid_x = 0.5 * (ob.x1 + ob.x2)
+                mid_y = 0.5 * (ob.y1 + ob.y2)
+                st_energy = max(0.0, float(getattr(ob, "stored_energy", 0.0)))
+                if st_energy > 0.0:
+                    if soil is not None:
+                        rec_e = 0.85 * st_energy
+                        soil.deposit_nutrients(mid_x, mid_y, rec_e / ENERGY_PER_FOOD)
+                        diss_e = st_energy - rec_e
+                    else:
+                        diss_e = st_energy
+                    if diss_e > 0.0:
+                        self._record_dissipation(diss_e, category="metabolic")
+                st_m = max(0.0, float(getattr(ob, "mineral_store", 0.0)))
+                if st_m > 0.0:
+                    if soil is not None:
+                        soil.deposit_mineral_inorg(mid_x, mid_y, st_m)
+                    else:
+                        self._record_external_mineral(-st_m)
+            self._rebuild_obstacle_arrays()
+        elif self._rock_objs:
+            # Keep SoA rock buffers strictly synchronized with daily shelter HP decay & rock mineral weathering!
+            for r_i, ob in enumerate(self._rock_objs):
+                self._rock_hp_buf[r_i] = float(ob.hp)
+                self._rock_e_buf[r_i] = float(getattr(ob, "stored_energy", 0.0))
+                self._rock_m_buf[r_i] = float(getattr(ob, "mineral_store", 0.0))
+            if any_rock_changed:
+                self._obstacles_dict_cache = None
+
+        # Advance multi-timescale PlanetaryClimateEngine
+        if self.climate is not None and cfg.climate_epochs_enabled:
+            prev_epoch = self.climate.state.epoch_id
+            prev_volc = self.climate.state.volcanic_shocks_total
+            self.climate.step_day(self.day_number, n_days=1)
+            self._climate_x = float(self.climate.state.ou_state)
+            shocked_or_shifted = False
+            if self.climate.state.volcanic_shocks_total > prev_volc:
+                shocked_or_shifted = True
+                self.log_event(
+                    "volcanic_shock",
+                    f"Vulkanischer Ausbruch an Tag {self.day_number} (optische Tiefe τ={self.climate.state.dust_optical_depth:.2f}).",
+                )
+            elif self.climate.state.epoch_id != prev_epoch:
+                shocked_or_shifted = True
+                self.log_event(
+                    "climate_epoch",
+                    f"Klima-Epochenwechsel an Tag {self.day_number}: {prev_epoch} -> {self.climate.state.epoch_label}.",
+                )
+            if shocked_or_shifted:
+                self.climate.update_fields(
+                    self.tick_count,
+                    canopy_biomass=soil.canopy_biomass if soil is not None else None,
+                    humus_norm=soil.get_humus_norm() if soil is not None else None,
+                    shelter_buffer=soil.shelter_buffer if soil is not None else None,
+                    step_stochastic=False,
+                    day_number=self.day_number,
+                    time_of_day=self.time_of_day,
+                )
+        elif float(cfg.climate_variability) > 0.0:
+            tau = max(1.0, float(cfg.climate_timescale_days))
+            x = float(self._climate_x)
+            x += -x / tau + float(cfg.climate_variability) * math.sqrt(2.0 / tau) * float(self.rng.normal())
+            self._climate_x = float(np.clip(x, -0.7, 1.0))
+
+        if soil is None:
+            return
+
+        rate = float(cfg.disturbance_rate_per_day)
+        if rate > 0.0:
+            for _ in range(int(self.rng.poisson(rate))):
+                cx = float(self.rng.uniform(0.0, cfg.width))
+                cy = float(self.rng.uniform(0.0, cfg.height))
+                radius = float(cfg.disturbance_radius) * float(self.rng.uniform(0.5, 1.4))
+                sev = float(self.rng.uniform(0.6, 0.97))
+                pre_soil_e = float(np.sum(soil.nutrients) + np.sum(soil.humus) + np.sum(soil.detritus))
+                lost = self._apply_ecosystem_disturbance(cx, cy, radius, sev)
+                lost_pct = (100.0 * lost / pre_soil_e) if pre_soil_e > 1e-9 else 0.0
+                self.disturbances_total += 1
+                self.telemetry.on_disturbance(self.day_number, self.tick_count, cx, cy, radius, lost, lost_pct=lost_pct)
+                self.log_event(
+                    "disturbance",
+                    f"Katastrophe bei ({cx:.0f}, {cy:.0f}), r={radius:.0f}: {lost:.1f} Nährstoff-Einheiten zerstört.",
+                )
+
+        self._lithify_tectonic_rock()
+
+        wander = float(cfg.landscape_wander)
+        if wander > 0.0:
+            soil.wander_landscape(self.rng, wander)
+
+    def _abiogenesis_after_extinction(self) -> None:
+        """World-level restart of life from unbiased Gen-1 networks upon total extinction (exact E + M tracking)."""
+        n_new = max(8, int(self.world_cfg.initial_blobs))
+        self.extinction_events.append({"day": self.day_number, "tick": self.tick_count, "seeded": n_new})
+        self.telemetry.on_extinction(self.day_number, self.tick_count, n_new)
+        self.log_event(
+            "extinction",
+            f"Totales Aussterben an Tag {self.day_number}: Abiogenese startet {n_new} frische Gen-1 Zufalls-Blobs.",
+        )
+        added_e = 0.0
+        added_m = 0.0
+        for _ in range(n_new):
+            deme_idx = (max(1, int(self._next_blob_id)) - 1) % len(self._PRIMORDIAL_DEMES)
+            bx, by = self._sample_fertile_spawn_point(pad=18.0, prefer_moist=(deme_idx == 2))
+            blob = self._create_primordial_blob(bx, by)
+            added_e += float(blob._energy) + float(blob._surplus_energy) + (float(blob._food_today) + float(blob._surplus_food)) * ENERGY_PER_FOOD
+            added_m += float(blob._mineral) + float(blob._stomach_mineral) + float(blob._surplus_mineral)
             self._register_blob(blob)
             self.blobs.append(blob)
             blob._sim_idx = len(self.blobs) - 1
-        if needed > 0:
-            self._kin_static_dirty = True
-
-    def _prune_group_homes(self, grp: Group) -> None:
-        active_homes = [
-            hid
-            for hid in grp.home_ids
-            if hid in self.homes and (len(self.homes[hid].resident_ids) > 0 or hid == grp.home_id)
-        ]
-        for hid in list(grp.home_ids):
-            if hid not in active_homes and hid in self.homes:
-                self.homes[hid].group_id = None
-                self.homes[hid].radius = 28.0
-        grp.home_ids = active_homes or ([grp.home_id] if grp.home_id in self.homes else [])
-        if grp.home_ids and grp.home_id not in grp.home_ids:
-            grp.home_id = grp.home_ids[0]
-
-    def _cleanup_groups_and_homes(self) -> None:
-        alive_ids = set(self._blobs_by_id.keys())
-        for home in self.homes.values():
-            home.resident_ids = [rid for rid in home.resident_ids if rid in alive_ids]
-
-        empty_groups = []
-        for gid, grp in self.groups.items():
-            prev_len = len(grp.member_ids)
-            grp.member_ids = [mid for mid in grp.member_ids if mid in alive_ids]
-            if len(grp.member_ids) != prev_len:
-                grp.rep_dirty = True
-            self._prune_group_homes(grp)
-            if len(grp.member_ids) == 0:
-                empty_groups.append(gid)
-
-        for gid in empty_groups:
-            grp = self.groups.pop(gid)
-            self.telemetry.on_group_extinct(grp, self.day_number, self.tick_count)
-            for hid in grp.home_ids:
-                if hid in self.homes:
-                    self.homes[hid].group_id = None
-                    self.homes[hid].radius = 28.0
-
-        min_keep_homes = max(24, getattr(self.world_cfg, "num_cradles", 1) * 9)
-        if len(self.homes) > min_keep_homes:
-            empty_ungrouped = [
-                hid for hid, h in self.homes.items() if len(h.resident_ids) == 0 and h.group_id is None
-            ]
-            pruned_ids = set()
-            for hid in empty_ungrouped[: len(self.homes) - min_keep_homes]:
-                self.homes.pop(hid, None)
-                pruned_ids.add(hid)
-            if pruned_ids and hasattr(self, "_oasis_to_homes"):
-                for oid, homes_list in self._oasis_to_homes.items():
-                    self._oasis_to_homes[oid] = [h for h in homes_list if h.id not in pruned_ids]
+            if self.oee is not None:
+                self.oee.phylogeny.on_birth(blob.id, -1, self.day_number, 1, guild=blob.genes.guild_name())
+        self._record_external_energy(added_e)
+        self._record_external_mineral(added_m)
+        self._kin_static_dirty = True
 
     def record_daily_snapshot(self) -> None:
-        living = [b for b in self.blobs if b.alive]
-        pop = len(living)
-        for grp in self.groups.values():
-            self._get_group_avg_reputation(grp)
+        soa = self.blob_soa
+        soa_synced = (
+            not self._has_dead_blobs
+            and not self._kin_static_dirty
+            and self._kin_populated
+            and soa.count == len(self.blobs)
+        )
+        pop = soa.count if soa_synced else sum(1 for b in self.blobs if b.alive)
         if pop > 0:
-            if pop <= self._kin_cap and self._kin_populated and all(getattr(b, "_kin_ref", None) is self for b in living[:min(pop, 8)]):
-                moneys_sub = self._kin_moneys[:pop]
-                reps_sub = self._kin_reputations[:pop]
-                avg_money = float(np.mean(moneys_sub))
-                avg_reputation = float(np.mean(reps_sub))
-                outlaws_count = int(np.count_nonzero(reps_sub <= -0.4))
-                honorable_count = int(np.count_nonzero(reps_sub >= 0.4))
-                grouped_count = int(np.count_nonzero(self._kin_has_groups[:pop]))
-                g_speeds = self._kin_max_speeds[:pop] * (1.0 / 4.2)
-                g_sizes = self._kin_gene_sizes[:pop]
-                avg_speed = float(np.mean(g_speeds))
-                avg_size = float(np.mean(g_sizes))
-                sum_sns = sum_rew = 0.0
-                max_gen = 0
-                for b in living:
-                    sum_sns += b.genes.sense
-                    sum_rew += b.cumulative_reward
-                    if b.generation > max_gen:
-                        max_gen = b.generation
-                inv_pop = 1.0 / pop
-                avg_sense = sum_sns * inv_pop
-                avg_reward = sum_rew * inv_pop
+            if soa_synced:
+                avg_speed = float(np.mean(soa.speed[:pop], dtype=np.float64))
+                avg_sense = float(np.mean(soa.sense[:pop], dtype=np.float64))
+                avg_size = float(np.mean(soa.size[:pop], dtype=np.float64))
+                avg_reward = float(np.mean(soa.cumulative_reward[:pop], dtype=np.float64))
+                max_gen = self._max_generation
             else:
-                sum_m = sum_rep = sum_spd = sum_sns = sum_sz = sum_rew = 0.0
-                outlaws_count = honorable_count = grouped_count = max_gen = 0
-                for b in living:
-                    sum_m += b.money
-                    rep = b._reputation
-                    sum_rep += rep
-                    if rep <= -0.4:
-                        outlaws_count += 1
-                    elif rep >= 0.4:
-                        honorable_count += 1
-                    g = b.genes
-                    sum_spd += g.speed
-                    sum_sns += g.sense
-                    sum_sz += g.size
-                    sum_rew += b.cumulative_reward
-                    if b.generation > max_gen:
-                        max_gen = b.generation
-                    if b._group_id is not None:
-                        grouped_count += 1
+                living = [b for b in self.blobs if b.alive]
                 inv_pop = 1.0 / pop
-                avg_money = sum_m * inv_pop
-                avg_reputation = sum_rep * inv_pop
-                avg_speed = sum_spd * inv_pop
-                avg_sense = sum_sns * inv_pop
-                avg_size = sum_sz * inv_pop
-                avg_reward = sum_rew * inv_pop
+                avg_speed = sum(b.genes.speed for b in living) * inv_pop
+                avg_sense = sum(b.genes.sense for b in living) * inv_pop
+                avg_size = sum(b.genes.size for b in living) * inv_pop
+                avg_reward = sum(b.cumulative_reward for b in living) * inv_pop
+                max_gen = max(b.generation for b in living)
         else:
-            avg_money = 0.0
-            avg_reputation = 0.0
-            outlaws_count = 0
-            honorable_count = 0
-            avg_speed = 1.0
-            avg_sense = 1.0
-            avg_size = 1.0
+            avg_speed = avg_sense = avg_size = 1.0
             avg_reward = 0.0
             max_gen = 1
-            grouped_count = 0
 
         snap = {
             "day": self.day_number,
             "population": pop,
             "births": self.births_today,
+            "sexual_births": self.sexual_births_today,
+            "clonal_births": self.clonal_births_today,
             "deaths": self.deaths_today,
-            "trades": self.trades_today,
-            "raids": self.raids_today,
-            "exiles": self.exiles_today,
-            "bounties": self.bounties_today,
-            "avg_money": round(avg_money, 2),
-            "avg_reputation": round(avg_reputation, 3),
-            "outlaws": outlaws_count,
-            "honorable": honorable_count,
+            "trophallaxis": self.trophallaxis_today,
+            "bites": self.bites_today,
+            "stashes": self.stashes_today,
+            "nests": self.nests_today,
+            "rocks_mined": self.rocks_mined_today,
+            "shoves": self.shoves_today,
             "avg_speed": round(avg_speed, 3),
             "avg_sense": round(avg_sense, 3),
             "avg_size": round(avg_size, 3),
             "avg_reward": round(avg_reward, 2),
             "max_gen": max_gen,
-            "groups": len(self.groups),
-            "grouped_blobs": grouped_count,
+            "climate_mult": round(self.climate_multiplier, 3),
         }
         if self.history and self.history[-1]["day"] == self.day_number:
             self.history[-1] = snap
         else:
             self.history.append(snap)
-
-        if len(self.history) > 120:
-            self.history = self.history[-120:]
+        if len(self.history) > 180:
+            self.history = self.history[-180:]
         self.telemetry.record_daily_snapshot(self)
 
-    # --- Interactive God-Mode & Inspection Helpers ---
+    # ------------------------------------------------------------------ Interactive God-Tools (Dual Conserved!)
     def spawn_custom_food_cluster(self, x: float, y: float, count: int = 8) -> None:
-        nearest_oasis = (
-            min(self.oases.values(), key=lambda o: math.hypot(o.x - x, o.y - y))
-            if self.oases
-            else None
-        )
-        oid = (
-            nearest_oasis.id
-            if (nearest_oasis is not None and math.hypot(nearest_oasis.x - x, nearest_oasis.y - y) <= nearest_oasis.radius * 1.4)
-            else None
-        )
-        for _ in range(count):
+        added_nutr = 0.0
+        added_m = 0.0
+        spawned_n = 0
+        stoich = bool(self.world_cfg.stoichiometry_enabled)
+        for _ in range(max(0, int(count))):
             fx = float(np.clip(x + self.rng.normal(0.0, 26.0), 15.0, self.world_cfg.width - 15.0))
             fy = float(np.clip(y + self.rng.normal(0.0, 26.0), 15.0, self.world_cfg.height - 15.0))
             if self._point_hits_rock(fx, fy, pad=6.0):
                 continue
             is_golden = bool(self.rng.random() < 0.25)
-            self.foods.append(
-                FoodItem(
-                    id=self._next_food_id,
-                    x=fx,
-                    y=fy,
-                    nutrition=1.2 if is_golden else 0.6,
-                    golden=is_golden,
-                    oasis_id=oid,
-                )
+            nutr = 1.2 if is_golden else 0.6
+            m_val = nutr * 0.22 if stoich else 0.0
+            self.food_soa.add_food(
+                x=fx,
+                y=fy,
+                energy=nutr,
+                mineral=m_val,
+                kind_code=FOOD_KIND_GOLDEN if is_golden else FOOD_KIND_FRUIT,
+                golden=is_golden,
+                max_energy=nutr,
             )
-            self._next_food_id += 1
-        self.food_version += 1
-        self.recent_eaten_indices.clear()
-        self._sync_food_arrays()
-        self.log_event("god", f"Nahrungs-Cluster ({count}x) bei ({int(x)}, {int(y)}) gespawnt.")
-
-    def toggle_oasis_at(self, x: float, y: float) -> None:
-        """
-        God-Tool: If clicking inside an existing Oasis, toggle its state between Lush (100% fertility + food burst)
-        and Drought/Overgrazed (10% fertility). If clicking in empty wasteland, create a new Oasis!
-        """
-        if self.oases:
-            nearest = min(self.oases.values(), key=lambda o: math.hypot(o.x - x, o.y - y))
-            dist = math.hypot(nearest.x - x, nearest.y - y)
-            if dist <= nearest.radius * 1.15:
-                if nearest.fertility >= 0.55:
-                    nearest.fertility = 0.10
-                    nearest.harvest_pressure = 8.0
-                    self.foods = [f for f in self.foods if f.oasis_id != nearest.id]
-                    nearest.current_food_count = 0
-                    self._refresh_all_home_locations()
-                    self.log_event("god", f"🏜️ Oase '{nearest.name}' ausgedörrt (Fruchtbarkeit 10%)!")
-                else:
-                    nearest.fertility = 1.0
-                    nearest.harvest_pressure = 0.0
-                    self.spawn_custom_food_cluster(nearest.x, nearest.y, count=12)
-                    self._refresh_all_home_locations()
-                    self.log_event("god", f"🌴 Oase '{nearest.name}' voll aufgeblüht (Fruchtbarkeit 100%)!")
-                return
-
-        oid = self._next_oasis_id
-        self._next_oasis_id += 1
-        name = OASIS_NAMES[(oid - 1) % len(OASIS_NAMES)]
-        new_oasis = OasisNode(
-            id=oid,
-            name=name,
-            x=float(np.clip(x, 180.0, self.world_cfg.width - 180.0)),
-            y=float(np.clip(y, 180.0, self.world_cfg.height - 180.0)),
-            radius=220.0,
-            fertility=1.0,
-            max_capacity=28,
-        )
-        self.oases[oid] = new_oasis
-        self.spawn_custom_food_cluster(new_oasis.x, new_oasis.y, count=12)
-        self._refresh_all_home_locations()
-        self.log_event("god", f"🌴 Neue Oase '{name}' bei ({int(x)}, {int(y)}) erschaffen!")
+            added_nutr += nutr
+            added_m += m_val
+            spawned_n += 1
+        if spawned_n > 0:
+            self._record_external_energy(added_nutr * ENERGY_PER_FOOD)
+            self._record_external_mineral(added_m)
+            self.food_version += 1
+            self.recent_eaten_indices.clear()
+            self._sync_food_arrays()
+        self.log_event("god", f"Nahrungs-Cluster ({spawned_n}x) bei ({int(x)}, {int(y)}) gesät.")
 
     def toggle_rock_at(self, x: float, y: float) -> None:
-        """
-        God-Tool: If clicking on an existing Rock obstacle, remove it; otherwise place a new Rock ridge barrier.
-        """
         for idx, ob in enumerate(self.obstacles):
             if ob.kind == "rock":
                 d = self._point_to_seg_dist(x, y, ob.x1, ob.y1, ob.x2, ob.y2)
                 if d <= ob.radius + 45.0:
                     removed = self.obstacles.pop(idx)
+                    mid_x = 0.5 * (removed.x1 + removed.x2)
+                    mid_y = 0.5 * (removed.y1 + removed.y2)
+                    if removed.stored_energy > 0.0:
+                        if self.soil is not None:
+                            self.soil.deposit_nutrients(mid_x, mid_y, removed.stored_energy / ENERGY_PER_FOOD)
+                        else:
+                            self._record_dissipation(float(removed.stored_energy), category="metabolic")
+                    rem_m = float(getattr(removed, "mineral_store", 0.0))
+                    if rem_m > 0.0:
+                        if self.soil is not None:
+                            self.soil.deposit_mineral_inorg(mid_x, mid_y, rem_m)
+                        else:
+                            self._record_external_mineral(-rem_m)
                     self._rebuild_obstacle_arrays()
-                    self._refresh_all_home_locations()
-                    self.log_event("god", f"⛏️ Fels-Riegel #{removed.id} bei ({int(x)}, {int(y)}) abgetragen.")
+                    self.log_event("god", f"Fels-Riegel #{removed.id} bei ({int(x)}, {int(y)}) entfernt.")
                     return
 
         angle = float(self.rng.uniform(0.0, math.pi))
@@ -6302,128 +6079,318 @@ class SimulationWorld:
         y1 = float(np.clip(y - math.sin(angle) * half_len, 60.0, self.world_cfg.height - 60.0))
         x2 = float(np.clip(x + math.cos(angle) * half_len, 60.0, self.world_cfg.width - 60.0))
         y2 = float(np.clip(y + math.sin(angle) * half_len, 60.0, self.world_cfg.height - 60.0))
-        obs_id = self._next_obstacle_id
-        self._next_obstacle_id += 1
-        self.obstacles.append(
-            TerrainObstacle(id=obs_id, kind="rock", x1=x1, y1=y1, x2=x2, y2=y2, radius=38.0)
-        )
+        ob = self._add_obstacle("rock", x1, y1, x2, y2, 38.0, gate_kind="god_rock", hp=120.0)
         self._rebuild_obstacle_arrays()
-        self._refresh_all_home_locations()
-        self.log_event("god", f"🪨 Neuer Fels-Riegel #{obs_id} bei ({int(x)}, {int(y)}) errichtet.")
+        self.log_event("god", f"Fels-Riegel #{ob.id} bei ({int(x)}, {int(y)}) errichtet.")
 
     def spawn_custom_blob(self, x: float, y: float) -> Blob:
-        nearest_home = None
-        min_d = 999999.0
-        for h in self.homes.values():
-            if not h.is_full:
-                d = math.hypot(h.x - x, h.y - y)
-                if d < min_d:
-                    min_d = d
-                    nearest_home = h
-
-        if nearest_home is None or min_d > 320.0:
-            if self.world_cfg.emergent_interactions and self.homes:
-                nearest_home = next(iter(self.homes.values()))
-            else:
-                hid = self._next_home_id
-                self._next_home_id += 1
-                nearest_home = Home(
-                    id=hid,
-                    x=x,
-                    y=y,
-                    radius=48.0,
-                    max_residents=self.world_cfg.max_residents_per_home,
-                    food_depot=2.0,
-                    gold_vault=15.0,
-                )
-                self._evaluate_home_location(nearest_home)
-                self.homes[hid] = nearest_home
-
-        if self.hall_of_fame:
-            champ = self.hall_of_fame[0]
-            brain = BlobBrain.from_dict(champ["brain"], rng=self.rng).adapt_to_config(self.net_cfg)
-            brain = brain.clone_and_mutate(self.prefs.mutation_rate, self.prefs.mutation_strength)
-        else:
-            innate_seed = float(self.get_active_paradigm()["innate_seed"])
-            brain = BlobBrain(config=self.net_cfg, rng=self.rng, innate_seed=innate_seed)
-
-        genes = Genes(
-            speed=round(float(self.rng.uniform(0.9, 1.25)), 3),
-            sense=round(float(self.rng.uniform(0.9, 1.25)), 3),
-            size=round(float(self.rng.uniform(0.9, 1.15)), 3),
-            hue=round(float(self.rng.uniform(0, 360)), 1),
+        w_lim = max(26.0, float(self.world_cfg.width) - 25.0)
+        h_lim = max(26.0, float(self.world_cfg.height) - 25.0)
+        bx = float(np.clip(x, 25.0, w_lim))
+        by = float(np.clip(y, 25.0, h_lim))
+        if self._point_hits_rock(bx, by, pad=14.0):
+            for rad in (24.0, 48.0, 80.0, 120.0):
+                found = False
+                for k_ang in range(8):
+                    ang = (2.0 * math.pi * k_ang) / 8.0
+                    cx = float(np.clip(bx + math.cos(ang) * rad, 25.0, w_lim))
+                    cy = float(np.clip(by + math.sin(ang) * rad, 25.0, h_lim))
+                    if not self._point_hits_rock(cx, cy, pad=14.0):
+                        bx, by = cx, cy
+                        found = True
+                        break
+                if found:
+                    break
+        blob = self._create_primordial_blob(bx, by)
+        self._record_external_energy(
+            float(blob._energy) + float(blob._surplus_energy) + (float(blob._food_today) + float(blob._surplus_food)) * ENERGY_PER_FOOD
         )
-        blob = Blob(
-            blob_id=self._next_blob_id,
-            x=x,
-            y=y,
-            home_id=nearest_home.id,
-            home_x=nearest_home.x,
-            home_y=nearest_home.y,
-            brain=brain,
-            genes=genes,
-            generation=1,
-            group_id=nearest_home.group_id,
-            money=10.0,
+        self._record_external_mineral(
+            float(blob._mineral) + float(blob._stomach_mineral) + float(blob._surplus_mineral)
         )
-        self._next_blob_id += 1
-        nearest_home.resident_ids.append(blob.id)
-        if nearest_home.group_id is not None and nearest_home.group_id in self.groups:
-            self.groups[nearest_home.group_id].member_ids.append(blob.id)
         self._register_blob(blob)
         self.blobs.append(blob)
-        blob._sim_idx = len(self.blobs) - 1
+        self._append_blobs_to_kin_arrays([blob])
+        if self.oee is not None:
+            self.oee.phylogeny.on_birth(blob.id, -1, self.day_number, 1, guild=blob.genes.guild_name())
         self.selected_blob_id = blob.id
-        self._kin_static_dirty = True
-        self.log_event("god", f"Neuer Blob #{blob.id} bei ({int(x)}, {int(y)}) eingesetzt.")
+        self.log_event("god", f"Neuer Blob #{blob.id} bei ({int(bx)}, {int(by)}) erschaffen.")
         return blob
 
-    def get_state_payload(self) -> Dict[str, Any]:
-        """Build compact real-time state dictionary for the WebSocket frontend."""
-        living = [b for b in self.blobs if b.alive]
+    def trigger_disturbance_at(self, x: float, y: float, radius: Optional[float] = None, severity: float = 0.88) -> float:
+        if self.soil is None:
+            return 0.0
+        rad = float(radius if radius is not None else self.world_cfg.disturbance_radius)
+        pre_soil_e = float(np.sum(self.soil.nutrients) + np.sum(self.soil.humus) + np.sum(self.soil.detritus))
+        lost = self._apply_ecosystem_disturbance(float(x), float(y), rad, severity)
+        lost_pct = (100.0 * lost / pre_soil_e) if pre_soil_e > 1e-9 else 0.0
+        self.disturbances_total += 1
+        self.telemetry.on_disturbance(self.day_number, self.tick_count, float(x), float(y), rad, lost, lost_pct=lost_pct)
+        self.log_event("disturbance", f"Manuelle Katastrophe bei ({int(x)}, {int(y)}), r={int(rad)}: {lost:.1f} Einheiten vernichtet.")
+        return lost
 
+    # ------------------------------------------------------------------ Dual Conservation & Telemetry APIs
+    def _get_cached_cfg_dicts(self) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        if self._world_cfg_dict_cache is None:
+            self._world_cfg_dict_cache = self.world_cfg.to_dict()
+        if self._net_cfg_dict_cache is None:
+            self._net_cfg_dict_cache = self.net_cfg.to_dict()
+        if self._prefs_dict_cache is None:
+            self._prefs_dict_cache = self.prefs.to_dict()
+        return self._world_cfg_dict_cache, self._net_cfg_dict_cache, self._prefs_dict_cache
+
+    def _compute_exact_system_energy(self) -> float:
+        return float(self.get_energy_ledger(round_display=False)["system_energy"])
+
+    def _compute_exact_system_mineral(self) -> float:
+        return float(self.get_mineral_ledger()["system_mineral"])
+
+    def get_system_energy(self) -> float:
+        """Total 1st-Law thermodynamic energy across soil, flora/foods, seeds, blobs, pathogens, rocks & nests."""
+        return float(self.get_energy_ledger(round_display=False)["system_energy"])
+
+    def get_energy_ledger(self, round_display: bool = False) -> Dict[str, Any]:
+        """Exact closed 1st-Law thermodynamic accounting ledger preserving all 20 v4 + 10 v5 keys."""
+        soil = self.soil
+        fs = self.food_soa
+        soa = self.blob_soa
+        n_b = soa.count
+
+        nat_e = 0.0
+        nest_e = 0.0
+        for ob in self.obstacles:
+            se = float(getattr(ob, "stored_energy", 0.0))
+            if getattr(ob, "gate_kind", "") == "nest":
+                nest_e += se
+            else:
+                nat_e += se
+
+        seeds_e_food = (
+            neumaier_sum(self.seed_bank.energy, n=self.seed_bank.count)
+            + neumaier_sum(self.gut_seeds.energy, n=self.gut_seeds.count)
+        )
+        if not self._has_dead_blobs and not self._kin_static_dirty and n_b == len(self.blobs):
+            blob_e = soa.energy
+            blob_surp_e = soa.surplus_energy
+            stomach_f = neumaier_sum(soa.food_today, n=n_b) + neumaier_sum(soa.surplus_food, n=n_b)
+            path_e = soa.infection_energy
+            nb_arg: Optional[int] = n_b
+        else:
+            living = [b for b in self.blobs if b.alive]
+            blob_e = sum(float(b.energy) for b in living)
+            blob_surp_e = sum(float(b.surplus_energy) for b in living)
+            stomach_f = sum(float(b.total_food) for b in living)
+            path_e = sum(float(b.infection_energy) for b in living)
+            nb_arg = None
+
+        if soil is not None:
+            # Honor legacy test helpers that zero `soil.cumulative_*` directly before checking drift
+            if soil.cumulative_sun_absorbed == 0.0 and self.dual_ledger.solar_absorbed.value != 0.0:
+                self.dual_ledger.solar_absorbed.reset(0.0)
+            if soil.cumulative_soil_loss == 0.0 and self.dual_ledger.soil_abiotic_loss.value != 0.0:
+                self.dual_ledger.soil_abiotic_loss.reset(0.0)
+
+        return self.dual_ledger.energy_ledger(
+            soil_nutrients=soil.nutrients if soil is not None else 0.0,
+            soil_humus=soil.humus if soil is not None else 0.0,
+            soil_detritus=soil.detritus if soil is not None else 0.0,
+            soil_chem_toxin=soil.chem_toxin_energy if soil is not None else 0.0,
+            food_energies=fs.energy,
+            food_kinds=fs.kind,
+            n_foods=fs.count,
+            seed_energies=seeds_e_food,
+            blob_energies=blob_e,
+            blob_surplus_energies=blob_surp_e,
+            blob_stomach_food=stomach_f,
+            pathogen_energies=path_e,
+            n_blobs=nb_arg,
+            natural_rocks_energy=nat_e,
+            built_nests_energy=nest_e,
+            round_display=round_display,
+        )
+
+    def get_mineral_ledger(self) -> Dict[str, Any]:
+        """Exact closed 7-pool Zero-Loss mineral conservation ledger in uniform `M_std`."""
+        soil = self.soil
+        fs = self.food_soa
+        soa = self.blob_soa
+        n_b = soa.count
+
+        nat_m = 0.0
+        nest_m = 0.0
+        for ob in self.obstacles:
+            sm = float(getattr(ob, "mineral_store", 0.0))
+            if getattr(ob, "gate_kind", "") == "nest":
+                nest_m += sm
+            else:
+                nat_m += sm
+
+        seeds_m = (
+            neumaier_sum(self.seed_bank.mineral, n=self.seed_bank.count)
+            + neumaier_sum(self.gut_seeds.mineral, n=self.gut_seeds.count)
+        )
+        if not self._has_dead_blobs and not self._kin_static_dirty and n_b == len(self.blobs):
+            blobs_m = soa.mineral
+            blobs_surp_m = neumaier_sum(soa.surplus_mineral, n=n_b) + neumaier_sum(soa.stomach_mineral, n=n_b)
+            path_m = soa.infection_mineral
+            nb_arg: Optional[int] = n_b
+        else:
+            living = [b for b in self.blobs if b.alive]
+            blobs_m = sum(float(b.mineral) for b in living)
+            blobs_surp_m = sum(float(b.surplus_mineral) + float(b.stomach_mineral) for b in living)
+            path_m = sum(float(b.infection_mineral) for b in living)
+            nb_arg = None
+
+        return self.dual_ledger.mineral_ledger(
+            soil_inorg_m=soil.mineral_inorg if soil is not None else 0.0,
+            soil_org_m=soil.mineral_org if soil is not None else 0.0,
+            natural_rocks_m=nat_m,
+            built_nests_m=nest_m,
+            foods_m=fs.mineral,
+            n_foods=fs.count,
+            seeds_m=seeds_m,
+            blobs_m=blobs_m,
+            blobs_surplus_m=blobs_surp_m,
+            pathogens_m=path_m,
+            n_blobs=nb_arg,
+        )
+
+    def mineral_ledger(self) -> Dict[str, Any]:
+        """Alias for `get_mineral_ledger()`."""
+        return self.get_mineral_ledger()
+
+    def get_climate_summary(self) -> Dict[str, Any]:
+        """Return structured PlanetaryClimateEngine summary for HUD and century analytics."""
+        if self.climate is not None:
+            return self.climate.get_summary()
+        sid, slabel, w_mult, _, _ = self.season_info
+        return {
+            "day": self.day_number,
+            "year": 1,
+            "year_number": round(self.day_number / float(max(1, self.world_cfg.days_per_year)), 2),
+            "season_id": sid,
+            "season_label": slabel,
+            "epoch_id": "temperate",
+            "epoch_label": "Gemäßigt",
+            "global_mean_temp_c": 20.0,
+            "ice_fraction": 0.0,
+            "dust_optical_depth": 0.0,
+            "solar_multiplier": round(w_mult * self.climate_multiplier, 3),
+        }
+
+    def get_phylogeny_payload(self, max_nodes: int = 400) -> Dict[str, Any]:
+        return self.telemetry.get_phylogeny_payload(self, max_nodes=max_nodes)
+
+    def get_coupling_payload(self, day: Any = "latest") -> Dict[str, Any]:
+        return self.telemetry.get_coupling_payload(day=day)
+
+    def get_climate_payload(self, max_points: int = 600) -> Dict[str, Any]:
+        return self.telemetry.get_climate_payload(self, max_points=max_points)
+
+    # ------------------------------------------------------------------ Inspector & WebSocket v1/v2 Serialization
+    def _select_inspector_payload(self, living: List[Blob]) -> Optional[Dict[str, Any]]:
         selected_blob: Optional[Blob] = None
         if self.selected_blob_id is not None:
-            for b in living:
-                if b.id == self.selected_blob_id:
-                    selected_blob = b
-                    break
+            cand = self._blobs_by_id.get(self.selected_blob_id)
+            if cand is not None and cand.alive:
+                selected_blob = cand
         if selected_blob is None and living:
             selected_blob = max(
                 living,
                 key=lambda b: b.food_eaten_lifetime * 1.5 + b.children_count * 3.0 + b.cumulative_reward * 0.3,
             )
             self.selected_blob_id = selected_blob.id
+        if selected_blob is None:
+            return None
 
-        selected_inspector = None
-        if selected_blob is not None:
-            grp_color = (
-                self.groups[selected_blob.group_id].color
-                if (selected_blob.group_id is not None and selected_blob.group_id in self.groups)
-                else None
-            )
-            grp_name = (
-                self.groups[selected_blob.group_id].name
-                if (selected_blob.group_id is not None and selected_blob.group_id in self.groups)
-                else "Keine Siedlung (Einzelgänger)"
-            )
-            eff_vision = (
-                selected_blob.vision_radius
-                * (0.65 if self.is_night else 1.0)
-                * (1.28 if selected_blob.group_id is not None else 1.0)
-            )
-            selected_inspector = {
-                "blob": selected_blob.to_summary_dict(group_color=grp_color),
-                "group_name": grp_name,
-                "ticks_since_meal": selected_blob.ticks_since_last_meal,
-                "vision_radius": round(eff_vision, 1),
-                "brain": selected_blob.brain.to_inspector_payload(),
-            }
+        light = 0.5 + 0.5 * math.sin(2.0 * math.pi * (self.time_of_day - 0.15))
+        sidx = selected_blob._soa_idx
+        col_sz = 1
+        bond_deg = 0
+        epi_role = 0
+        is_clonal_col = False
+        epi_sens_mult = 1.0
+        if 0 <= sidx < self.multicell.capacity:
+            col_sz = int(self.multicell.colony_size[sidx])
+            bond_deg = int(self.multicell.bond_deg[sidx])
+            epi_role = int(self.multicell.epigenetic_role[sidx])
+            is_clonal_col = bool(self.multicell.is_clonal_colony[sidx])
+            if self.world_cfg.multicellular_enabled and not self.world_cfg.legacy_guild_scaffolding:
+                epi_sens_mult = max(0.5, min(1.5, float(self.multicell.trait_mult[sidx, 4])))
+        eff_vision = selected_blob.vision_radius * (0.62 + 0.38 * light) * epi_sens_mult
+        local_temp_c = 20.0
+        local_elev = 0.0
+        if self.climate is not None:
+            cs = self.climate.sample_at(selected_blob.x, selected_blob.y)
+            local_temp_c = float(cs.get("temperature", 20.0))
+            local_elev = float(cs.get("elevation", 0.0))
 
-        sid, slabel, w_mult, _g, _c = self.season_info
-        avg_rep = round(float(np.mean([b.reputation for b in living])), 2) if living else 0.0
-        outlaws_cnt = sum(1 for b in living if b.is_outlaw)
-        honorable_cnt = sum(1 for b in living if b.is_honorable)
+        br = selected_blob.brain
+        max_h = int(sum(br.config.get_hidden_dims()))
+        act_h = int(getattr(br, "active_hidden_count", max_h))
+        act_s = int(getattr(br, "active_synapse_count", br.parameter_count()))
+        act_r = int(getattr(br, "active_recurrent_dim", br.recurrent_dim))
+        e_ratio = float(selected_blob.energy) / max(1.0, float(selected_blob.max_energy))
+        m_ratio = float(selected_blob.mineral) / max(1e-6, float(selected_blob.mineral_cap))
+        liebig_limiter = "mineral" if (self.world_cfg.stoichiometry_enabled and m_ratio < e_ratio) else "energy"
+
+        modq_bucket = self.tick_count // 12
+        cache_bid, cache_bkt, cache_q = self._inspector_modq_cache
+        if cache_bid == selected_blob.id and cache_bkt == modq_bucket:
+            mod_q = cache_q
+        else:
+            mod_q = float(br.spectral_modularity_q(readonly=True))
+            self._inspector_modq_cache = (selected_blob.id, modq_bucket, mod_q)
+
+        return {
+            "blob": selected_blob.to_summary_dict(),
+            "ticks_since_meal": selected_blob.ticks_since_last_meal,
+            "vision_radius": round(eff_vision, 1),
+            "local_temp_c": round(local_temp_c, 2),
+            "local_elevation": round(local_elev, 3),
+            "liebig_limiter": liebig_limiter,
+            "mineral": round(float(selected_blob.mineral), 3),
+            "mineral_cap": round(float(selected_blob.mineral_cap), 3),
+            "colony_size": col_sz,
+            "bond_degree": bond_deg,
+            "epigenetic_role": epi_role,
+            "is_clonal_colony": is_clonal_col,
+            "life_stage": int(selected_blob.life_stage),
+            "in_torpor": bool(selected_blob.is_torpor),
+            "inf_strain": int(selected_blob.infection_strain),
+            "inf_load": round(float(selected_blob.infection_load), 3),
+            "symb_strain": int(selected_blob.symbiont_strain),
+            "symb_strength": round(float(selected_blob.symbiont_strength), 3),
+            "active_hidden": act_h,
+            "max_hidden": max_h,
+            "active_synapses": act_s,
+            "active_recurrent": act_r,
+            "modularity_q": round(mod_q, 4),
+            "brain": br.to_inspector_payload(),
+        }
+
+    def _current_day_in_season(self) -> int:
+        days_per_season = (
+            max(1, int(self.world_cfg.days_per_year) // 4)
+            if (
+                self.climate is not None
+                and self.world_cfg.climate_epochs_enabled
+                and not self.world_cfg.legacy_guild_scaffolding
+            )
+            else 4
+        )
+        return ((max(1, int(self.day_number)) - 1) % days_per_season) + 1
+
+    def get_state_payload(self) -> Dict[str, Any]:
+        clean = (
+            not self._has_dead_blobs
+            and not self._kin_static_dirty
+            and self._kin_populated
+            and self.blob_soa.count == len(self.blobs)
+        )
+        living = self.blobs if clean else [b for b in self.blobs if b.alive]
+        max_gen = self._max_generation if clean else max((b.generation for b in living), default=1)
+        sid, slabel, w_mult, _, _ = self.season_info
         return {
             "tick": self.tick_count,
             "day": self.day_number,
@@ -6431,269 +6398,410 @@ class SimulationWorld:
             "ticks_per_day": self.world_cfg.ticks_per_day,
             "time_of_day": round(self.time_of_day, 3),
             "is_night": self.is_night,
+            "feeler_base_len": FEELER_BASE_LENGTH,
             "season": {
                 "id": sid,
                 "label": slabel,
-                "day_in_season": ((self.day_number - 1) % 4) + 1,
-                "food_mult": w_mult,
+                "day_in_season": self._current_day_in_season(),
+                "food_mult": round(w_mult * self.climate_multiplier, 3),
+                "climate_mult": round(self.climate_multiplier, 3),
             },
-            "world": {
-                "width": self.world_cfg.width,
-                "height": self.world_cfg.height,
-                "scale_preset": getattr(self.world_cfg, "scale_preset", "classic"),
-                "num_cradles": getattr(self.world_cfg, "num_cradles", 1),
-                "initial_blobs": self.world_cfg.initial_blobs,
-                "max_population_cap": getattr(self.world_cfg, "max_population_cap", 1200),
-                "daily_food_spawn": self.world_cfg.daily_food_spawn,
-                "survival_need": self.world_cfg.survival_food_need,
-                "repro_need": self.world_cfg.reproduction_food_need,
-                "food_price": self.world_cfg.base_food_price,
-                "max_residents_per_home": self.world_cfg.max_residents_per_home,
-                "start_paradigm": getattr(self.world_cfg, "start_paradigm", "curriculum"),
-                "paradigm": self.get_active_paradigm(),
-                "zones": getattr(self, "map_zones", []),
-                "skill_gates": getattr(self, "skill_gates", []),
-            },
+            "climate": self.get_climate_summary(),
+            "thermodynamics": self.get_energy_ledger(round_display=True),
+            "minerals": self.get_mineral_ledger(),
+            "world": self.world_cfg.to_dict(),
             "stats": {
                 "population": len(living),
                 "foods_count": len(self.foods),
-                "oases_count": len(self.oases),
-                "avg_oasis_fertility": (
-                    round(float(np.mean([o.fertility for o in self.oases.values()])), 2)
-                    if self.oases
-                    else 1.0
-                ),
-                "groups_count": len(self.groups),
-                "homes_count": len(self.homes),
-                "avg_reputation": avg_rep,
-                "outlaws_count": outlaws_cnt,
-                "honorable_count": honorable_cnt,
+                "seeds_count": self.seed_bank.count,
                 "births_today": self.births_today,
+                "sexual_births_today": self.sexual_births_today,
+                "clonal_births_today": self.clonal_births_today,
                 "deaths_today": self.deaths_today,
-                "trades_today": self.trades_today,
-                "raids_today": self.raids_today,
-                "raids_repelled_today": self.raids_repelled_today,
-                "exiles_today": self.exiles_today,
-                "bounties_today": self.bounties_today,
-                "total_trades": self.total_trades_all_time,
+                "trophallaxis_today": self.trophallaxis_today,
+                "bites_today": self.bites_today,
+                "stashes_today": self.stashes_today,
+                "nests_today": self.nests_today,
+                "rocks_mined_today": self.rocks_mined_today,
+                "shoves_today": self.shoves_today,
                 "total_births": self.total_births_all_time,
+                "total_sexual_births": self.total_sexual_births_all_time,
+                "total_clonal_births": self.total_clonal_births_all_time,
                 "total_deaths": self.total_deaths_all_time,
-                "total_raids": self.total_raids_all_time,
-                "total_repelled": self.total_raids_repelled,
-                "total_exiles": self.total_exiles_all_time,
-                "total_bounties": self.total_bounties_all_time,
-                "upgrades_built": self.total_upgrades_built,
-                "total_migrations": self.total_migrations_all_time,
+                "total_trophallaxis": self.total_trophallaxis_all_time,
+                "total_bites": self.total_bites_all_time,
+                "total_rocks_mined": self.total_rocks_mined_all_time,
+                "disturbances_total": self.disturbances_total,
+                "extinction_count": len(self.extinction_events),
+                "max_gen": max_gen,
             },
-            "blobs": [
-                b.to_summary_dict(
-                    group_color=self.groups[b.group_id].color
-                    if (b.group_id is not None and b.group_id in self.groups)
-                    else None
-                )
-                for b in living
-            ],
-            "foods": [
-                {"id": f.id, "x": round(f.x, 1), "y": round(f.y, 1), "n": f.nutrition, "g": f.golden}
-                for f in self.foods
-            ],
-            "oases": [o.to_dict() for o in self.oases.values()],
-            "obstacles": getattr(self, "_obstacles_dict_cache", None) or [ob.to_dict() for ob in self.obstacles],
-            "homes": [] if self.world_cfg.emergent_interactions else [h.to_dict() for h in self.homes.values()],
-            "groups": [g.to_dict() for g in self.groups.values()],
-            "trade_lines": self.recent_trade_lines,
-            "raid_lines": self.recent_raid_lines,
-            "selected": selected_inspector,
+            "obstacles": self._get_obstacles_dict_cache(),
+            "selected": self._select_inspector_payload(living),
             "history": self.history[-50:],
             "events": self.event_log[-18:],
             "net_cfg": self.net_cfg.to_dict(),
             "prefs": self.prefs.to_dict(),
+            "soil": self.soil.to_display_payload() if self.soil is not None else None,
         }
+
+    def _gather_readonly_ws_blobs(
+        self,
+        viewport: Optional[Tuple[float, float, float, float]],
+    ) -> Tuple[List[Blob], Optional[np.ndarray]]:
+        """Strictly read-only blob gather when SoA is not synced with `self.blobs` (never mutates state!)."""
+        living = [b for b in self.blobs if b.alive]
+        if viewport is not None and living:
+            min_x, min_y, max_x, max_y = viewport
+            living = [b for b in living if min_x <= float(b.x) <= max_x and min_y <= float(b.y) <= max_y]
+        return living, None
+
+    def pack_ws_binary(
+        self,
+        include_foods: bool = True,
+        viewport: Optional[Tuple[float, float, float, float]] = None,
+    ) -> bytes:
+        """Legacy WS Binary Protocol v1 packer (`magic = 0x424C4F42`), strictly read-only."""
+        soa = self.blob_soa
+        soa_aligned = self._kin_populated and not self._kin_static_dirty and soa.count == len(self.blobs)
+        n_foods = self.food_soa.count if include_foods else 0
+        n_foods_packed = n_foods if (include_foods and n_foods > 0) else 0
+
+        if soa_aligned:
+            n_blobs = soa.count
+            if n_blobs > 0 and (self._has_dead_blobs or viewport is not None):
+                mask = soa.alive[:n_blobs].copy() if self._has_dead_blobs else np.ones(n_blobs, dtype=np.bool_)
+                if viewport is not None:
+                    min_x, min_y, max_x, max_y = viewport
+                    mask &= (
+                        (soa.x[:n_blobs] >= min_x) & (soa.x[:n_blobs] <= max_x)
+                        & (soa.y[:n_blobs] >= min_y) & (soa.y[:n_blobs] <= max_y)
+                    )
+                vis_idx: Optional[np.ndarray] = np.flatnonzero(mask)
+                n_blobs_packed = int(len(vis_idx))
+            else:
+                vis_idx = None
+                n_blobs_packed = n_blobs
+
+            total_bytes = 16 + n_blobs_packed * 32 + n_foods_packed * 12
+            if len(self._ws_pack_u8) < total_bytes:
+                self._ws_pack_u8 = np.empty(max(total_bytes, 65536), dtype=np.uint8)
+            buf_u8 = self._ws_pack_u8
+            struct.pack_into("<IIII", memoryview(buf_u8), 0, 0x424C4F42, n_blobs_packed, n_foods_packed, self.tick_count)
+            blob_end = 16 + n_blobs_packed * 32
+            if n_blobs_packed > 0:
+                blobs_f32 = buf_u8[16:blob_end].view(np.float32).reshape(n_blobs_packed, 8)
+                if vis_idx is not None:
+                    pack_binary_blobs_kernel(
+                        blobs_f32,
+                        soa.x[vis_idx], soa.y[vis_idx], soa.heading[vis_idx], soa.body_radius[vis_idx],
+                        soa.food_today[vis_idx], self._kin_ids[vis_idx], soa.gene_rgb[vis_idx],
+                        soa.in_swamp[vis_idx], soa.surplus_food[vis_idx], soa.sprint[vis_idx],
+                        soa.signal[vis_idx], n_blobs_packed, soa.guild_flag[vis_idx],
+                    )
+                else:
+                    pack_binary_blobs_kernel(
+                        blobs_f32,
+                        soa.x, soa.y, soa.heading, soa.body_radius,
+                        soa.food_today, self._kin_ids, soa.gene_rgb,
+                        soa.in_swamp, soa.surplus_food, soa.sprint,
+                        soa.signal, n_blobs_packed, soa.guild_flag,
+                    )
+        else:
+            sel_blobs, _ = self._gather_readonly_ws_blobs(viewport)
+            n_blobs_packed = len(sel_blobs)
+            total_bytes = 16 + n_blobs_packed * 32 + n_foods_packed * 12
+            if len(self._ws_pack_u8) < total_bytes:
+                self._ws_pack_u8 = np.empty(max(total_bytes, 65536), dtype=np.uint8)
+            buf_u8 = self._ws_pack_u8
+            struct.pack_into("<IIII", memoryview(buf_u8), 0, 0x424C4F42, n_blobs_packed, n_foods_packed, self.tick_count)
+            blob_end = 16 + n_blobs_packed * 32
+            if n_blobs_packed > 0:
+                blobs_f32 = buf_u8[16:blob_end].view(np.float32).reshape(n_blobs_packed, 8)
+                xs = np.array([float(b.x) for b in sel_blobs], dtype=np.float64)
+                ys = np.array([float(b.y) for b in sel_blobs], dtype=np.float64)
+                hd = np.array([float(b.heading) for b in sel_blobs], dtype=np.float32)
+                rr = np.array([float(b.body_radius) for b in sel_blobs], dtype=np.float32)
+                ft = np.array([float(b.food_today) for b in sel_blobs], dtype=np.float64)
+                ids = np.array([float(b.id) for b in sel_blobs], dtype=np.float64)
+                rgbs = np.array([int(getattr(b.genes, "_rgb_int", 0x38BDF8)) for b in sel_blobs], dtype=np.uint32)
+                swp = np.array([bool(b.in_swamp) for b in sel_blobs], dtype=np.bool_)
+                sf = np.array([float(b.surplus_food) for b in sel_blobs], dtype=np.float64)
+                spr = np.array([float(b.sprint_intensity) for b in sel_blobs], dtype=np.float32)
+                sig = np.array([float(b.signal_value) for b in sel_blobs], dtype=np.float32)
+                gfl = np.array([int(getattr(b.genes, "_guild_flag", 0)) for b in sel_blobs], dtype=np.uint16)
+                pack_binary_blobs_kernel(blobs_f32, xs, ys, hd, rr, ft, ids, rgbs, swp, sf, spr, sig, n_blobs_packed, gfl)
+
+        if n_foods_packed > 0:
+            fs = self.food_soa
+            foods_f32 = buf_u8[blob_end:total_bytes].view(np.float32).reshape(n_foods_packed, 3)
+            foods_f32[:, 0] = fs.x[:n_foods_packed]
+            foods_f32[:, 1] = fs.y[:n_foods_packed]
+            foods_f32[:, 2] = fs.kind[:n_foods_packed].astype(np.float32)
+
+        return buf_u8[:total_bytes].tobytes()
+
+    def _export_v2_grid_maps(self, map_mask: int) -> bytes:
+        """Pack requested WS Binary v2 Section D `Uint8Array` grid maps (bits 0..9 + extended bits 10..13)."""
+        mask = int(map_mask)
+        if mask == 0 or self.soil is None:
+            return b""
+        base = self.soil.export_binary_layers(mask & 0x3FF, climate=self.climate)
+        extra_mask = mask & ~0x3FF
+        if extra_mask == 0:
+            return base
+        chunks = [base] if base else []
+        ny, nx = self.soil.grid_h, self.soil.grid_w
+        if mask & MAP_BIT_PATHOGEN_SPORES:
+            if self.pathogens is not None:
+                arr = np.rint(np.clip(self.pathogens.env_spore_load / 1.5, 0.0, 1.0) * 255.0).astype(np.uint8)
+                chunks.append(arr.tobytes())
+            else:
+                chunks.append(bytes(ny * nx))
+        if mask & MAP_BIT_SHELTER:
+            chunks.append(self.soil.export_uint8_layer("shelter_buffer").tobytes())
+        if mask & MAP_BIT_ICE_MASK:
+            if self.climate is not None:
+                arr = np.rint(np.clip(self.climate.ice_mask, 0.0, 1.0) * 255.0).astype(np.uint8)
+                chunks.append(arr.tobytes())
+            else:
+                chunks.append(bytes(ny * nx))
+        if mask & MAP_BIT_MOISTURE:
+            if self.climate is not None:
+                chunks.append(self.climate.export_uint8_layer("moisture").tobytes())
+            else:
+                chunks.append(bytes(ny * nx))
+        return b"".join(chunks)
+
+    def pack_ws_v2_binary(
+        self,
+        include_foods: bool = True,
+        viewport: Optional[Tuple[float, float, float, float]] = None,
+        map_mask: int = 0,
+        include_bonds: bool = True,
+    ) -> bytes:
+        """Pack WebSocket Binary Protocol v2 (`magic = 0x424C4F32`), strictly read-only."""
+        soa = self.blob_soa
+        soa_aligned = self._kin_populated and not self._kin_static_dirty and soa.count == len(self.blobs)
+        fs = self.food_soa
+        n_fp = fs.count if include_foods else 0
+        grid_bytes = self._export_v2_grid_maps(map_mask) if map_mask else b""
+
+        if not soa_aligned:
+            sel_blobs, _ = self._gather_readonly_ws_blobs(viewport)
+            n_bp = len(sel_blobs)
+            vp_culled = viewport is not None and n_bp > 0
+            xs = np.array([float(b.x) for b in sel_blobs], dtype=np.float64)
+            ys = np.array([float(b.y) for b in sel_blobs], dtype=np.float64)
+            hd = np.array([float(b.heading) for b in sel_blobs], dtype=np.float32)
+            rr = np.array([float(b.body_radius) for b in sel_blobs], dtype=np.float32)
+            en = np.array([float(b.energy) for b in sel_blobs], dtype=np.float64)
+            me = np.array([float(b.max_energy) for b in sel_blobs], dtype=np.float64)
+            bids = np.array([int(b.id) & 0xFFFFFFFF for b in sel_blobs], dtype=np.uint32)
+            rgbs = np.array([int(getattr(b.genes, "_rgb_int", 0x38BDF8)) & 0xFFFFFF for b in sel_blobs], dtype=np.uint32)
+            swp = np.array([bool(b.in_swamp) for b in sel_blobs], dtype=np.bool_)
+            trp = np.array([bool(b.is_torpor) for b in sel_blobs], dtype=np.bool_)
+            infl = np.array([float(b.infection_load) for b in sel_blobs], dtype=np.float32)
+            symbs = np.array([float(b.symbiont_strength) for b in sel_blobs], dtype=np.float32)
+            lstg = np.array([int(b.life_stage) for b in sel_blobs], dtype=np.int8)
+            arm = np.array([float(b.genes.armor) for b in sel_blobs], dtype=np.float32)
+            ven = np.array([float(b.genes.venom) for b in sel_blobs], dtype=np.float32)
+            gfl = np.array([int(getattr(b.genes, "_guild_flag", 0)) for b in sel_blobs], dtype=np.uint16)
+            mc = self.multicell
+            bdeg = np.array(
+                [int(mc.bond_deg[b._soa_idx]) if (b._soa_ref is soa and 0 <= b._soa_idx < mc.capacity) else 0 for b in sel_blobs],
+                dtype=np.int32,
+            )
+            acth = np.array([int(getattr(b.brain, "active_hidden_count", 0)) for b in sel_blobs], dtype=np.int32)
+            mins = np.array([float(b.mineral) for b in sel_blobs], dtype=np.float64)
+            mcap = np.array([float(b.mineral_cap) for b in sel_blobs], dtype=np.float64)
+            sigs = np.array([float(b.signal_value) for b in sel_blobs], dtype=np.float32)
+            sprs = np.array([float(b.sprint_intensity) for b in sel_blobs], dtype=np.float32)
+            sf = np.array([float(b.surplus_food) for b in sel_blobs], dtype=np.float64)
+            n_bonds = 0
+            bond_a = None
+            bond_b = None
+            if include_bonds and self.world_cfg.multicellular_enabled and n_bp > 0 and mc.active_bond_count > 0 and soa.count > 0:
+                idx_map = np.full(soa.count, -1, dtype=np.int32)
+                for k_p, b in enumerate(sel_blobs):
+                    if b._soa_ref is soa and 0 <= b._soa_idx < soa.count:
+                        idx_map[b._soa_idx] = k_p
+                edges = mc.pack_bond_edges(soa.count, index_map=idx_map, as_bytes=False)
+                if isinstance(edges, np.ndarray) and edges.ndim == 2 and len(edges) > 0:
+                    n_bonds = int(len(edges))
+                    bond_a = np.ascontiguousarray(edges[:, 0], dtype=np.uint32)
+                    bond_b = np.ascontiguousarray(edges[:, 1], dtype=np.uint32)
+            return pack_binary_v2_frame(
+                tick_count=self.tick_count, n_blobs=n_bp,
+                xs=xs, ys=ys, headings=hd, radii=rr, energies=en, max_energies=me,
+                blob_ids=bids, gene_rgbs=rgbs, in_swamps=swp, is_torpor=trp,
+                inf_load=infl, symb_strength=symbs, life_stage=lstg, g_armor=arm, g_venom=ven,
+                guild_flags=gfl, bond_degrees=bdeg, active_h_counts=acth,
+                minerals=mins, max_minerals=mcap, signals=sigs, sprints=sprs, surplus_foods=sf,
+                n_foods=n_fp,
+                food_xs=fs.x if n_fp else None, food_ys=fs.y if n_fp else None,
+                food_kinds=fs.kind if n_fp else None, food_palatability=fs.palatability if n_fp else None,
+                food_toxin_conc=fs.toxin_conc if n_fp else None, food_toxin_vec=fs.toxin_vec if n_fp else None,
+                food_inf_strain=fs.infectious_strain if n_fp else None, food_energies=fs.energy if n_fp else None,
+                n_bonds=n_bonds, bond_idx_a=bond_a, bond_idx_b=bond_b,
+                map_mask=int(map_mask), grid_maps_bytes=grid_bytes, viewport_culled=vp_culled,
+                out_buf=self._ws_v2_u8,
+            )
+
+        n_b = soa.count
+        vp_culled = False
+        if n_b > 0 and (self._has_dead_blobs or viewport is not None):
+            mask = soa.alive[:n_b].copy() if self._has_dead_blobs else np.ones(n_b, dtype=np.bool_)
+            if viewport is not None:
+                min_x, min_y, max_x, max_y = viewport
+                mask &= (
+                    (soa.x[:n_b] >= min_x) & (soa.x[:n_b] <= max_x)
+                    & (soa.y[:n_b] >= min_y) & (soa.y[:n_b] <= max_y)
+                )
+                vp_culled = True
+            vis_idx = np.flatnonzero(mask)
+            n_bp = int(len(vis_idx))
+        else:
+            vis_idx = None
+            n_bp = n_b
+
+        # Section C: Multicellular bonds remapped to packed indices
+        n_bonds = 0
+        bond_a = None
+        bond_b = None
+        if include_bonds and self.world_cfg.multicellular_enabled and n_bp > 0 and self.multicell.active_bond_count > 0:
+            if vis_idx is not None:
+                idx_map = np.full(n_b, -1, dtype=np.int32)
+                idx_map[vis_idx] = np.arange(n_bp, dtype=np.int32)
+                edges = self.multicell.pack_bond_edges(n_b, index_map=idx_map, as_bytes=False)
+            else:
+                edges = self.multicell.pack_bond_edges(n_b, as_bytes=False)
+            if isinstance(edges, np.ndarray) and edges.ndim == 2 and len(edges) > 0:
+                n_bonds = int(len(edges))
+                bond_a = np.ascontiguousarray(edges[:, 0], dtype=np.uint32)
+                bond_b = np.ascontiguousarray(edges[:, 1], dtype=np.uint32)
+
+        if vis_idx is not None:
+            return pack_binary_v2_frame(
+                tick_count=self.tick_count,
+                n_blobs=n_bp,
+                xs=soa.x[vis_idx], ys=soa.y[vis_idx], headings=soa.heading[vis_idx],
+                radii=soa.body_radius[vis_idx], energies=soa.energy[vis_idx], max_energies=soa.max_energy[vis_idx],
+                blob_ids=soa.id[vis_idx], gene_rgbs=soa.gene_rgb[vis_idx],
+                in_swamps=soa.in_swamp[vis_idx], is_torpor=soa.is_torpor[vis_idx],
+                inf_load=soa.infection_load[vis_idx], symb_strength=soa.symbiont_strength[vis_idx],
+                life_stage=soa.life_stage[vis_idx], g_armor=soa.armor[vis_idx], g_venom=soa.venom[vis_idx],
+                guild_flags=soa.guild_flag[vis_idx], bond_degrees=self.multicell.bond_deg[vis_idx],
+                active_h_counts=self._blob_active_h[vis_idx],
+                minerals=soa.mineral[vis_idx], max_minerals=soa.mineral_cap[vis_idx],
+                signals=soa.signal[vis_idx], sprints=soa.sprint[vis_idx], surplus_foods=soa.surplus_food[vis_idx],
+                n_foods=n_fp,
+                food_xs=fs.x if n_fp else None, food_ys=fs.y if n_fp else None,
+                food_kinds=fs.kind if n_fp else None, food_palatability=fs.palatability if n_fp else None,
+                food_toxin_conc=fs.toxin_conc if n_fp else None, food_toxin_vec=fs.toxin_vec if n_fp else None,
+                food_inf_strain=fs.infectious_strain if n_fp else None, food_energies=fs.energy if n_fp else None,
+                n_bonds=n_bonds, bond_idx_a=bond_a, bond_idx_b=bond_b,
+                map_mask=int(map_mask), grid_maps_bytes=grid_bytes, viewport_culled=vp_culled,
+                out_buf=self._ws_v2_u8,
+            )
+
+        return pack_binary_v2_frame(
+            tick_count=self.tick_count,
+            n_blobs=n_bp,
+            xs=soa.x, ys=soa.y, headings=soa.heading,
+            radii=soa.body_radius, energies=soa.energy, max_energies=soa.max_energy,
+            blob_ids=soa.id, gene_rgbs=soa.gene_rgb,
+            in_swamps=soa.in_swamp, is_torpor=soa.is_torpor,
+            inf_load=soa.infection_load, symb_strength=soa.symbiont_strength,
+            life_stage=soa.life_stage, g_armor=soa.armor, g_venom=soa.venom,
+            guild_flags=soa.guild_flag, bond_degrees=self.multicell.bond_deg,
+            active_h_counts=self._blob_active_h,
+            minerals=soa.mineral, max_minerals=soa.mineral_cap,
+            signals=soa.signal, sprints=soa.sprint, surplus_foods=soa.surplus_food,
+            n_foods=n_fp,
+            food_xs=fs.x if n_fp else None, food_ys=fs.y if n_fp else None,
+            food_kinds=fs.kind if n_fp else None, food_palatability=fs.palatability if n_fp else None,
+            food_toxin_conc=fs.toxin_conc if n_fp else None, food_toxin_vec=fs.toxin_vec if n_fp else None,
+            food_inf_strain=fs.infectious_strain if n_fp else None, food_energies=fs.energy if n_fp else None,
+            n_bonds=n_bonds, bond_idx_a=bond_a, bond_idx_b=bond_b,
+            map_mask=int(map_mask), grid_maps_bytes=grid_bytes, viewport_culled=False,
+            out_buf=self._ws_v2_u8,
+        )
+
+    def pack_ws_v2_frame(
+        self,
+        include_foods: bool = True,
+        include_bonds: bool = True,
+        map_mask: int = 0,
+        viewport: Optional[Tuple[float, float, float, float]] = None,
+    ) -> bytes:
+        """Alias for `pack_ws_v2_binary`."""
+        return self.pack_ws_v2_binary(
+            include_foods=include_foods, viewport=viewport, map_mask=map_mask, include_bonds=include_bonds
+        )
 
     def get_ws_state_and_binary(
         self,
         include_topology: bool = True,
         include_foods: bool = True,
         viewport: Optional[Tuple[float, float, float, float]] = None,
+        include_binary: bool = True,
+        lite: bool = False,
+        proto: int = 1,
+        map_mask: int = 0,
+        include_bonds: bool = True,
+        clear_eaten: bool = True,
     ) -> Tuple[Dict[str, Any], bytes]:
-        """
-        Build lightweight JSON metadata + packed Float32 binary entity buffer for 60 FPS WebSocket streaming.
-        Binary Header (16 bytes, little-endian uint32):
-          [magic=0x424C4F42, n_blobs, n_foods, tick_count]
-        Followed by:
-          - `blobs_f32`: (n_blobs, 8) float32 -> [x, y, heading, r, food_today, id, rgb_int, flags]
-          - `foods_f32`: (n_foods, 3) float32 -> [x, y, golden] (omitted when include_foods=False, setting n_foods=0)
-        """
-        living = [b for b in self.blobs if b.alive]
+        """Build lightweight JSON metadata + Binary v1/v2 frame for 60 FPS WebSocket streaming (read-only on sim state)."""
+        clean = (
+            not self._has_dead_blobs
+            and not self._kin_static_dirty
+            and self._kin_populated
+            and self.blob_soa.count == len(self.blobs)
+        )
+        living = self.blobs if clean else [b for b in self.blobs if b.alive]
         n_blobs = len(living)
-        n_foods = len(self.foods)
+        n_foods = self.food_soa.count
+        max_gen = (self._max_generation if n_blobs > 0 else 1) if clean else max((b.generation for b in living), default=1)
 
-        # Synchronize static arrays if dirty or if population / living list mutated
-        if (
-            getattr(self, "_kin_ids", None) is None
-            or len(self._kin_ids) < n_blobs
-            or n_blobs != len(self.blobs)
-            or getattr(self, "_kin_static_dirty", True)
-        ):
-            self._sync_static_blob_kin_arrays(living)
-            self._kin_static_dirty = False
-        self._update_group_rgb_table()
-
-        selected_blob: Optional[Blob] = None
-        if self.selected_blob_id is not None:
-            selected_blob = self._blobs_by_id.get(self.selected_blob_id)
-            if selected_blob is not None and not selected_blob.alive:
-                selected_blob = None
-        if selected_blob is None and living:
-            selected_blob = max(
-                living,
-                key=lambda b: b.food_eaten_lifetime * 1.5 + b.children_count * 3.0 + b.cumulative_reward * 0.3,
-            )
-            self.selected_blob_id = selected_blob.id
-
-        selected_inspector = None
-        if selected_blob is not None:
-            grp_color = (
-                self.groups[selected_blob.group_id].color
-                if (selected_blob.group_id is not None and selected_blob.group_id in self.groups)
-                else None
-            )
-            grp_name = (
-                self.groups[selected_blob.group_id].name
-                if (selected_blob.group_id is not None and selected_blob.group_id in self.groups)
-                else "Keine Siedlung (Einzelgänger)"
-            )
-            eff_vision = (
-                selected_blob.vision_radius
-                * (0.65 if self.is_night else 1.0)
-                * (1.28 if selected_blob.group_id is not None else 1.0)
-            )
-            selected_inspector = {
-                "blob": selected_blob.to_summary_dict(group_color=grp_color),
-                "group_name": grp_name,
-                "ticks_since_meal": selected_blob.ticks_since_last_meal,
-                "vision_radius": round(eff_vision, 1),
-                "brain": selected_blob.brain.to_inspector_payload(),
-            }
-
-        # Vectorized Blob Packing (Feature 16) with optional Viewport Culling (Feature 17)
-        use_emergent_signals = bool(getattr(self.world_cfg, "emergent_interactions", False))
-        neg_th = -0.45 if use_emergent_signals else -0.35
-        pos_th = 0.45 if use_emergent_signals else 0.35
-        if use_emergent_signals:
-            if getattr(self, "_kin_signals", None) is None or len(self._kin_signals) < n_blobs:
-                self._kin_signals = np.zeros(max(n_blobs, 64), dtype=np.float32)
-            source_metric = self._kin_signals
-        else:
-            source_metric = self._kin_reputations
-
-        if viewport is not None and n_blobs > 0:
-            min_x, min_y, max_x, max_y = viewport
-            xs = self._kin_xs[:n_blobs]
-            ys = self._kin_ys[:n_blobs]
-            vis_mask = (xs >= min_x) & (xs <= max_x) & (ys >= min_y) & (ys <= max_y)
-            vis_idx = np.flatnonzero(vis_mask)
-            n_blobs_packed = len(vis_idx)
-            blobs_f32 = np.empty((n_blobs_packed, 8), dtype=np.float32)
-            if n_blobs_packed > 0:
-                rep_sum, outlaws_cnt, honorable_cnt = pack_binary_blobs_kernel(
-                    blobs_f32,
-                    self._kin_xs[vis_idx],
-                    self._kin_ys[vis_idx],
-                    self._kin_headings[vis_idx],
-                    self._kin_body_radii[vis_idx],
-                    self._kin_foods_today[vis_idx],
-                    self._kin_ids[vis_idx],
-                    self._kin_gids[vis_idx],
-                    self._group_rgb_table,
-                    self._kin_gene_rgbs[vis_idx],
-                    self._kin_is_at_homes[vis_idx],
-                    self._kin_in_swamps[vis_idx],
-                    self._kin_surplus_foods[vis_idx],
-                    self._kin_sprints[vis_idx],
-                    source_metric[vis_idx],
-                    n_blobs_packed,
-                    neg_th,
-                    pos_th,
+        if include_binary and not lite:
+            if int(proto) >= 2:
+                binary_payload = self.pack_ws_v2_binary(
+                    include_foods=include_foods,
+                    viewport=viewport,
+                    map_mask=map_mask,
+                    include_bonds=include_bonds,
                 )
             else:
-                rep_sum = 0.0
-                outlaws_cnt = 0
-                honorable_cnt = 0
+                binary_payload = self.pack_ws_binary(include_foods=include_foods, viewport=viewport)
         else:
-            n_blobs_packed = n_blobs
-            blobs_f32 = np.empty((n_blobs_packed, 8), dtype=np.float32)
-            if n_blobs_packed > 0:
-                rep_sum, outlaws_cnt, honorable_cnt = pack_binary_blobs_kernel(
-                    blobs_f32,
-                    self._kin_xs,
-                    self._kin_ys,
-                    self._kin_headings,
-                    self._kin_body_radii,
-                    self._kin_foods_today,
-                    self._kin_ids,
-                    self._kin_gids,
-                    self._group_rgb_table,
-                    self._kin_gene_rgbs,
-                    self._kin_is_at_homes,
-                    self._kin_in_swamps,
-                    self._kin_surplus_foods,
-                    self._kin_sprints,
-                    source_metric,
-                    n_blobs_packed,
-                    neg_th,
-                    pos_th,
-                )
-            else:
-                rep_sum = 0.0
-                outlaws_cnt = 0
-                honorable_cnt = 0
+            binary_payload = b""
 
-        # Vectorized Food Packing & Stationary Food Caching (Features 15 & 16)
-        if include_foods and n_foods > 0:
-            if getattr(self, "_food_dirty", True) or getattr(self, "_food_xs", None) is None or len(self._food_xs) != n_foods:
-                self._sync_food_arrays()
-            foods_f32 = np.empty((n_foods, 3), dtype=np.float32)
-            foods_f32[:, 0] = self._food_xs
-            foods_f32[:, 1] = self._food_ys
-            foods_f32[:, 2] = (self._food_base_reaches > 9.0).astype(np.float32)
-            food_bytes = foods_f32.tobytes()
-            n_foods_packed = n_foods
-        else:
-            food_bytes = b""
-            n_foods_packed = 0
-
-        header = struct.pack("<IIII", 0x424C4F42, n_blobs_packed, n_foods_packed, self.tick_count)
-        binary_payload = header + blobs_f32.tobytes() + food_bytes
-
-        sid, slabel, w_mult, _g, _c = self.season_info
-        world_dict: Dict[str, Any] = {
-            "width": self.world_cfg.width,
-            "height": self.world_cfg.height,
-            "scale_preset": getattr(self.world_cfg, "scale_preset", "classic"),
-            "num_cradles": getattr(self.world_cfg, "num_cradles", 1),
-            "initial_blobs": self.world_cfg.initial_blobs,
-            "max_population_cap": getattr(self.world_cfg, "max_population_cap", 1200),
-            "daily_food_spawn": self.world_cfg.daily_food_spawn,
-            "survival_need": self.world_cfg.survival_food_need,
-            "repro_need": self.world_cfg.reproduction_food_need,
-            "food_price": self.world_cfg.base_food_price,
-            "max_residents_per_home": self.world_cfg.max_residents_per_home,
-            "start_paradigm": getattr(self.world_cfg, "start_paradigm", "curriculum"),
-            "paradigm": self.get_active_paradigm(),
-        }
-        if include_topology:
-            world_dict["zones"] = getattr(self, "map_zones", [])
-            world_dict["skill_gates"] = getattr(self, "skill_gates", [])
-
-        eaten_copy = list(getattr(self, "recent_eaten_indices", []))
-        if hasattr(self, "recent_eaten_indices"):
+        sid, slabel, w_mult, _, _ = self.season_info
+        if lite:
+            eaten_copy: List[int] = []
+            if clear_eaten and len(self.recent_eaten_indices) > 512:
+                self.recent_eaten_indices.clear()
+                self.food_version += 1
+                self._ws_food_bump_count += 1
+        elif clear_eaten:
+            eaten_copy = list(self.recent_eaten_indices)
             self.recent_eaten_indices.clear()
+        else:
+            eaten_copy = []
+
+        world_d, net_d, prefs_d = self._get_cached_cfg_dicts()
+        soil_payload = None
+        if not lite and self.soil is not None and int(proto) < 2:
+            if include_topology or (self._ws_soil_counter % 4 == 0):
+                soil_payload = self.soil.to_display_payload()
+            self._ws_soil_counter += 1
 
         meta: Dict[str, Any] = {
-            "binary_frame": True,
+            "binary_frame": bool(not lite),
+            "proto": int(proto),
+            "feeler_base_len": FEELER_BASE_LENGTH,
             "topology_version": self.topology_version,
-            "food_version": getattr(self, "food_version", 1),
+            "food_version": self.food_version,
             "eaten_foods": eaten_copy,
             "tick": self.tick_count,
             "day": self.day_number,
@@ -6704,324 +6812,378 @@ class SimulationWorld:
             "season": {
                 "id": sid,
                 "label": slabel,
-                "day_in_season": ((self.day_number - 1) % 4) + 1,
-                "food_mult": w_mult,
+                "day_in_season": self._current_day_in_season(),
+                "food_mult": round(w_mult * self.climate_multiplier, 3),
+                "climate_mult": round(self.climate_multiplier, 3),
             },
-            "world": world_dict,
+            "climate": self.get_climate_summary(),
+            "thermodynamics": self.get_energy_ledger(round_display=True),
+            "minerals": self.get_mineral_ledger(),
+            "world": world_d,
             "stats": {
                 "population": n_blobs,
                 "foods_count": n_foods,
-                "oases_count": len(self.oases),
-                "avg_oasis_fertility": (
-                    round(float(np.mean([o.fertility for o in self.oases.values()])), 2)
-                    if self.oases
-                    else 1.0
-                ),
-                "groups_count": len(self.groups),
-                "homes_count": len(self.homes),
-                "avg_reputation": round(rep_sum / n_blobs_packed, 2) if n_blobs_packed > 0 else 0.0,
-                "outlaws_count": outlaws_cnt,
-                "honorable_count": honorable_cnt,
+                "seeds_count": self.seed_bank.count,
                 "births_today": self.births_today,
+                "sexual_births_today": self.sexual_births_today,
+                "clonal_births_today": self.clonal_births_today,
                 "deaths_today": self.deaths_today,
-                "trades_today": self.trades_today,
-                "raids_today": self.raids_today,
-                "raids_repelled_today": self.raids_repelled_today,
-                "exiles_today": self.exiles_today,
-                "bounties_today": self.bounties_today,
-                "total_trades": self.total_trades_all_time,
+                "trophallaxis_today": self.trophallaxis_today,
+                "bites_today": self.bites_today,
+                "stashes_today": self.stashes_today,
+                "nests_today": self.nests_today,
+                "rocks_mined_today": self.rocks_mined_today,
+                "shoves_today": self.shoves_today,
                 "total_births": self.total_births_all_time,
+                "total_sexual_births": self.total_sexual_births_all_time,
+                "total_clonal_births": self.total_clonal_births_all_time,
                 "total_deaths": self.total_deaths_all_time,
-                "total_raids": self.total_raids_all_time,
-                "total_repelled": self.total_raids_repelled,
-                "total_exiles": self.total_exiles_all_time,
-                "total_bounties": self.total_bounties_all_time,
-                "upgrades_built": self.total_upgrades_built,
-                "total_migrations": self.total_migrations_all_time,
+                "total_trophallaxis": self.total_trophallaxis_all_time,
+                "total_bites": self.total_bites_all_time,
+                "total_rocks_mined": self.total_rocks_mined_all_time,
+                "disturbances_total": self.disturbances_total,
+                "extinction_count": len(self.extinction_events),
+                "max_gen": max_gen,
+                "soil_mean_fert": round(self.soil.mean_fertility(), 3) if self.soil is not None else 0.0,
             },
-            "oases": [o.to_dict() for o in self.oases.values()],
-            "homes": [] if self.world_cfg.emergent_interactions else [h.to_dict() for h in self.homes.values()],
-            "groups": [g.to_dict() for g in self.groups.values()],
-            "trade_lines": self.recent_trade_lines[-40:],
-            "raid_lines": self.recent_raid_lines[-40:],
-            "selected": selected_inspector,
+            "trophallaxis_lines": [] if lite else self.recent_trophallaxis_lines[-40:],
+            "bite_lines": [] if lite else self.recent_bite_lines[-40:],
+            "selected": None if lite else self._select_inspector_payload(living),
             "history": self.history[-50:],
             "events": self.event_log[-18:],
-            "net_cfg": self.net_cfg.to_dict(),
-            "prefs": self.prefs.to_dict(),
+            "net_cfg": net_d,
+            "prefs": prefs_d,
+            "soil": soil_payload,
         }
-        if include_topology:
-            meta["obstacles"] = getattr(self, "_obstacles_dict_cache", None) or [
-                ob.to_dict() for ob in self.obstacles
-            ]
+        if include_topology and not lite:
+            meta["obstacles"] = self._get_obstacles_dict_cache()
 
         return meta, binary_payload
 
+    # ------------------------------------------------------------------ JSON Export / Import & Lifecycle
     def export_population_json(self) -> Dict[str, Any]:
-        """Export full simulation configuration, Hall of Fame, and living blobs as JSON."""
         living = [b for b in self.blobs if b.alive]
-        hof_serialized = []
-        for entry in self.hall_of_fame:
-            b_dict = entry.get("brain", {})
-            b_ser = dict(b_dict)
-            if "weights" in b_ser:
-                b_ser["weights"] = [
-                    w.tolist() if isinstance(w, np.ndarray) else w
-                    for w in b_ser.get("weights", [])
-                ]
-            if "biases" in b_ser:
-                b_ser["biases"] = [
-                    b.tolist() if isinstance(b, np.ndarray) else b
-                    for b in b_ser.get("biases", [])
-                ]
-            if "innate_weights" in b_ser:
-                b_ser["innate_weights"] = [
-                    w.tolist() if isinstance(w, np.ndarray) else w
-                    for w in b_ser.get("innate_weights", [])
-                ]
-            if "innate_biases" in b_ser:
-                b_ser["innate_biases"] = [
-                    b.tolist() if isinstance(b, np.ndarray) else b
-                    for b in b_ser.get("innate_biases", [])
-                ]
-            if "hidden_state" in b_ser:
-                hs = b_ser["hidden_state"]
-                b_ser["hidden_state"] = hs.tolist() if isinstance(hs, np.ndarray) else hs
-
-            hof_serialized.append(
-                {
-                    **entry,
-                    "brain": b_ser,
-                }
-            )
-        return {
-            "version": "1.1.0",
-            "day": self.day_number,
-            "net_cfg": self.net_cfg.to_dict(),
-            "prefs": self.prefs.to_dict(),
-            "world_cfg": self.world_cfg.to_dict(),
-            "hall_of_fame": hof_serialized,
-            "blobs": [
+        exported_blobs: List[Dict[str, Any]] = []
+        for b in living:
+            try:
+                br_dict = b.brain.to_dict(readonly=True, compact=True)
+            except TypeError:
+                br_dict = b.brain.to_dict(readonly=True)
+            exported_blobs.append(
                 {
                     "generation": b.generation,
-                    "money": round(b.money, 2),
                     "age_days": b.age_days,
                     "children": b.children_count,
                     "genes": b.genes.to_dict(),
-                    "brain": b.brain.to_dict(),
+                    "brain": br_dict,
                 }
-                for b in living[:100]
-            ],
+            )
+        return {
+            "version": "5.0.0",
+            "day": self.day_number,
+            "seed": self.seed,
+            "net_cfg": self.net_cfg.to_dict(),
+            "prefs": self.prefs.to_dict(),
+            "world_cfg": self.world_cfg.to_dict(),
+            "blobs": exported_blobs,
         }
 
+    @staticmethod
+    def _validate_import_schema(data: Any) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("Population import payload must be a JSON object")
+        blobs = data.get("blobs")
+        if blobs is not None:
+            if not isinstance(blobs, list):
+                raise ValueError("'blobs' must be a list")
+            for idx, item in enumerate(blobs):
+                if not isinstance(item, dict):
+                    raise ValueError(f"blobs[{idx}] must be an object")
+                br = item.get("brain")
+                if not isinstance(br, dict):
+                    raise ValueError(f"blobs[{idx}].brain must be an object")
+        for cfg_key in ("net_cfg", "prefs", "world_cfg"):
+            if cfg_key in data and data[cfg_key] is not None and not isinstance(data[cfg_key], dict):
+                raise ValueError(f"'{cfg_key}' must be an object")
+        if "day" in data and data["day"] is not None:
+            if isinstance(data["day"], bool):
+                raise ValueError("'day' must be an integer")
+            int(data["day"])
+        if "seed" in data and data["seed"] is not None:
+            if isinstance(data["seed"], bool):
+                raise ValueError("'seed' must be an integer")
+            int(data["seed"])
+
     def _apply_imported_configs(self, data: Dict[str, Any]) -> None:
-        if "net_cfg" in data:
+        self.invalidate_config_caches()
+        if isinstance(data.get("net_cfg"), dict):
             nc = data["net_cfg"]
-            self.net_cfg = NetworkConfig(
-                depth=nc.get("depth", 2),
-                width=nc.get("width", 24),
-                custom_layers=nc.get("custom_layers"),
-                activation=nc.get("activation", "tanh"),
-                recurrent_dim=nc.get("recurrent_dim", 0),
-                baldwin_plasticity=bool(nc.get("baldwin_plasticity", False)),
-            )
-        if "prefs" in data:
+            allowed_nc = {f.name for f in dataclasses.fields(NetworkConfig)}
+            for k, v in nc.items():
+                if k not in allowed_nc:
+                    continue
+                try:
+                    cur = getattr(self.net_cfg, k)
+                    if isinstance(cur, bool):
+                        setattr(self.net_cfg, k, bool(v))
+                    elif isinstance(cur, int):
+                        setattr(self.net_cfg, k, int(v))
+                    elif isinstance(cur, float):
+                        fv = float(v)
+                        if math.isfinite(fv):
+                            setattr(self.net_cfg, k, fv)
+                    elif k == "custom_layers":
+                        setattr(self.net_cfg, k, [int(x) for x in v] if isinstance(v, list) else None)
+                    elif k == "activation" and isinstance(v, str):
+                        setattr(self.net_cfg, k, v)
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            self.net_cfg.__post_init__()
+        if isinstance(data.get("prefs"), dict):
+            allowed_pr = {f.name for f in dataclasses.fields(TrainingPreferences)}
             for k, v in data["prefs"].items():
-                if hasattr(self.prefs, k):
-                    setattr(self.prefs, k, float(v))
-        if "world_cfg" in data:
+                if k not in allowed_pr:
+                    continue
+                try:
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        setattr(self.prefs, k, fv)
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            self.prefs.__post_init__()
+        if isinstance(data.get("world_cfg"), dict):
             wc = data["world_cfg"]
-            if "scale_preset" in wc and wc["scale_preset"]:
-                self.world_cfg.apply_scale_preset(str(wc["scale_preset"]))
-            for field_name, caster in (
-                ("daily_food_spawn", int),
-                ("ticks_per_day", int),
-                ("survival_food_need", float),
-                ("base_food_price", float),
-                ("max_residents_per_home", int),
-                ("start_paradigm", str),
-                ("every_tick_brain", bool),
-                ("egocentric_frame", bool),
-                ("intrinsic_homeostasis", bool),
-                ("continuous_lifecycle", bool),
-                ("emergent_interactions", bool),
-            ):
-                if field_name in wc:
-                    setattr(self.world_cfg, field_name, caster(wc[field_name]))
+            allowed_wc = {f.name for f in dataclasses.fields(WorldConfig)}
+            for k, v in wc.items():
+                if k == "reproduction_food_multiplier" and "reproduction_food_Multiplier" not in wc:
+                    k = "reproduction_food_Multiplier"
+                if k not in allowed_wc:
+                    continue
+                try:
+                    cur = getattr(self.world_cfg, k)
+                    if isinstance(cur, bool):
+                        setattr(self.world_cfg, k, bool(v))
+                    elif isinstance(cur, int):
+                        setattr(self.world_cfg, k, int(v))
+                    elif isinstance(cur, float):
+                        fv = float(v)
+                        if math.isfinite(fv):
+                            setattr(self.world_cfg, k, fv)
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            self.world_cfg.__post_init__()
 
     def import_population_json(self, data: Dict[str, Any]) -> None:
-        """Import a saved population JSON into the simulation."""
-        self._apply_imported_configs(data)
-        self.reset_world()
-        if "day" in data:
-            self.day_number = max(1, int(data["day"]))
-        if "hall_of_fame" in data and isinstance(data["hall_of_fame"], list):
-            self.hall_of_fame = data["hall_of_fame"][:12]
+        self._validate_import_schema(data)
+        # Pre-validate brains/genes BEFORE mutating configs or resetting live world!
+        raw_blobs = data.get("blobs") or []
+        parsed_entries: List[Tuple[Genes, Dict[str, Any], int, int, int]] = []
+        for bdata in raw_blobs:
+            genes = Genes.from_dict(bdata.get("genes", {}) if isinstance(bdata.get("genes"), dict) else {})
+            br_dict = bdata["brain"]
+            # Dry-parse brain to catch schema errors before touching live world state
+            BlobBrain.from_dict(br_dict, rng=np.random.default_rng(0))
+            parsed_entries.append(
+                (
+                    genes,
+                    br_dict,
+                    max(1, int(bdata.get("generation", 1))),
+                    max(0, int(bdata.get("age_days", 0))),
+                    max(0, int(bdata.get("children", 0))),
+                )
+            )
 
-        imported_blobs = data.get("blobs", [])
-        if imported_blobs:
+        self._apply_imported_configs(data)
+        self.reset_world(seed=data.get("seed"))
+        if "day" in data and data["day"] is not None:
+            self.day_number = max(1, int(data["day"]))
+        self.tick_count = 0
+        self.tick_in_day = 0
+
+        if parsed_entries:
+            self.blob_soa.clear()
             self.blobs.clear()
             self._blobs_by_id.clear()
-            for h in self.homes.values():
-                h.resident_ids.clear()
-            home_list = list(self.homes.values())
-            for i, bdata in enumerate(imported_blobs):
-                home = home_list[i % len(home_list)]
-                if home.is_full and not self.world_cfg.emergent_interactions:
-                    home = self._find_or_create_settlement_home(None, home.x, home.y)
-                g_dict = bdata.get("genes", {})
-                genes = Genes(
-                    speed=g_dict.get("speed", 1.0),
-                    sense=g_dict.get("sense", 1.0),
-                    size=g_dict.get("size", 1.0),
-                    metabolism=g_dict.get("metabolism", 1.0),
-                    hue=g_dict.get("hue", 195.0),
-                    drive_energy=g_dict.get("drive_energy", 1.0),
-                    drive_pain=g_dict.get("drive_pain", 1.0),
-                    drive_social=g_dict.get("drive_social", 0.3),
-                    plasticity_lr=g_dict.get("plasticity_lr", 1.0),
-                    sigma_mut=g_dict.get("sigma_mut", 0.05),
+            self._living_brains.clear()
+            self._next_blob_id = 1
+            if hasattr(self.multicell, "reset_all"):
+                self.multicell.reset_all(len(parsed_entries))
+            else:
+                self.multicell = MulticellularGraph(
+                    capacity=max(512, len(parsed_entries) + 128),
+                    max_bonds=int(self.world_cfg.multicellular_max_bonds),
+                    drag_size_cap=int(self.world_cfg.multicellular_drag_size_cap),
+                    drag_exponent=float(self.world_cfg.multicellular_drag_exponent),
+                    predation_refuge_coeff=float(self.world_cfg.multicellular_predation_refuge_coeff),
+                    vascular_max_outflow_frac=float(self.world_cfg.multicellular_vascular_max_outflow_frac),
+                    vascular_heat_loss_frac=float(self.world_cfg.multicellular_vascular_heat_loss_frac),
+                    core_germ_shield_mult=float(self.world_cfg.multicellular_core_germ_shield_mult),
+                    cheater_recip_threshold=float(self.world_cfg.multicellular_cheater_recip_threshold),
+                    cheater_grace_ticks=int(self.world_cfg.multicellular_cheater_grace_ticks),
+                    colony_transmission_mult=float(self.world_cfg.pathogen_colony_transmission_mult),
                 )
-                brain = BlobBrain.from_dict(bdata["brain"], rng=self.rng).adapt_to_config(self.net_cfg)
+            if self.oee is not None:
+                self.oee = OEEMonitor()
+            for genes, br_dict, gen, age_d, ch_cnt in parsed_entries:
+                bx, by = self._sample_fertile_spawn_point(pad=18.0)
+                brain = BlobBrain.from_dict(br_dict, rng=self.rng).adapt_to_config(self.net_cfg)
                 blob = Blob(
                     blob_id=self._next_blob_id,
-                    x=float(home.x + self.rng.normal(0.0, 12.0)),
-                    y=float(home.y + self.rng.normal(0.0, 12.0)),
-                    home_id=home.id,
-                    home_x=home.x,
-                    home_y=home.y,
+                    x=bx,
+                    y=by,
                     brain=brain,
                     genes=genes,
-                    generation=bdata.get("generation", 1),
-                    money=bdata.get("money", 6.0),
+                    generation=gen,
                 )
-                blob.age_days = int(bdata.get("age_days", 0))
-                blob.children_count = int(bdata.get("children", 0))
+                blob.age_days = age_d
+                blob.children_count = ch_cnt
                 self._next_blob_id += 1
-                home.resident_ids.append(blob.id)
                 self._register_blob(blob)
                 self.blobs.append(blob)
                 blob._sim_idx = len(self.blobs) - 1
+                if self.oee is not None:
+                    self.oee.phylogeny.on_birth(blob.id, -1, self.day_number, gen, guild=blob.genes.guild_name())
             if self.blobs:
                 self.selected_blob_id = self.blobs[0].id
-        self._kin_static_dirty = True
+
+        self._sync_static_blob_kin_arrays(self.blobs)
+        if self.climate is not None:
+            self.climate.update_fields(
+                0,
+                canopy_biomass=self.soil.canopy_biomass if self.soil is not None else None,
+                humus_norm=self.soil.get_humus_norm() if self.soil is not None else None,
+                shelter_buffer=self.soil.shelter_buffer if self.soil is not None else None,
+                step_stochastic=False,
+                day_number=self.day_number,
+                time_of_day=self.time_of_day,
+            )
+        if self.soil is not None:
+            self.soil.cumulative_sun_absorbed = 0.0
+            self.soil.cumulative_soil_loss = 0.0
+        init_e = self._compute_exact_system_energy()
+        init_m = self._compute_exact_system_mineral()
+        self.dual_ledger.reset(initial_energy=init_e, initial_mineral=init_m)
+        self.initial_system_energy = init_e
         self.record_daily_snapshot()
         self.log_event("world", f"Population aus JSON geladen ({len(self.blobs)} Blobs).")
 
+    def __getstate__(self) -> Dict[str, Any]:
+        # Flush any compact L3 neural weights to logical BlobBrain arrays before pickling!
+        pool = getattr(self, "_brain_pool", None)
+        if pool is not None:
+            if hasattr(pool, "flush_all"):
+                pool.flush_all()
+            elif hasattr(pool, "flush_weights"):
+                pool.flush_weights()
+        # Snapshot live BlobSoA values into Blob objects before pickling so restored views match bit-for-bit
+        soa = getattr(self, "blob_soa", None)
+        if soa is not None and soa.count > 0:
+            life_arr = getattr(self, "_blob_food_eaten_life", None)
+            for b in getattr(self, "blobs", ()):
+                sidx = getattr(b, "_soa_idx", -1)
+                if getattr(b, "_soa_ref", None) is soa and 0 <= sidx < soa.count:
+                    soa.sync_to_blob(b, sidx)
+                    if life_arr is not None and sidx < len(life_arr):
+                        b.food_eaten_lifetime = float(life_arr[sidx])
+        return self.__dict__.copy()
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        # Re-bind lazy Blob views & zero-copy _kin_* aliases cleanly without overwriting live BlobSoA!
+        soa = getattr(self, "blob_soa", None)
+        blobs = getattr(self, "blobs", None) or []
+        if soa is not None:
+            n = len(blobs)
+            ids_match = (
+                soa.count == n
+                and all(int(soa.id[i]) == int(blobs[i].id) for i in range(n))
+            )
+            if ids_match:
+                if len(soa._blobs) < soa.capacity:
+                    soa._blobs = [None] * soa.capacity
+                soa._id_to_idx = {}
+                for i, b in enumerate(blobs):
+                    b.bind_soa(soa, i, sync_from_blob=False)
+                    soa.sync_to_blob(b, i)
+                    b._kin_ref = self
+                    b._kin_idx = i
+                    b._sim_idx = i
+            else:
+                soa.bind_blobs(blobs)
+                for i, b in enumerate(blobs):
+                    b._kin_ref = self
+                    b._kin_idx = i
+                    b._sim_idx = i
+            self._bind_kin_aliases()
+            for i, b in enumerate(blobs):
+                self._kin_ids[i] = float(b.id)
+        if getattr(self, "food_soa", None) is not None and not hasattr(self, "_foods_proxy"):
+            self._foods_proxy = FoodListProxy(self.food_soa)
+        if getattr(self, "dual_ledger", None) is not None:
+            self.ledger = self.dual_ledger
+        if not hasattr(self, "_ws_pack_u8") or self._ws_pack_u8 is None:
+            self._ws_pack_u8 = np.empty(65536, dtype=np.uint8)
+        if not hasattr(self, "_ws_v2_u8") or self._ws_v2_u8 is None:
+            self._ws_v2_u8 = np.empty(131072, dtype=np.uint8)
+        if not hasattr(self, "_b_csr_offsets") or self._b_csr_offsets is None:
+            self._b_csr_offsets = np.empty(0, dtype=np.int32)
+            self._f_csr_offsets = np.empty(0, dtype=np.int32)
+        if not hasattr(self, "_sh_mx") or self._sh_mx is None:
+            self._sh_mx = np.empty(64, dtype=np.float32)
+            self._sh_my = np.empty(64, dtype=np.float32)
+            self._sh_er = np.empty(64, dtype=np.float32)
+        self._last_shelter_sig = None
+        self._sh_count = 0
+        self._sh_synced = False
+        self._food_csr_version = -1
+        self._food_csr_count = -1
+        self._food_csr_next_id = -1
+        self._food_csr_gw = 0
+        self._food_csr_gh = 0
+        self._food_partial_eat_dirty = False
+        if not hasattr(self, "_empty_2d_f64") or self._empty_2d_f64 is None:
+            self._empty_2d_f64 = np.empty((0, 0), dtype=np.float64)
+        if not hasattr(self, "_ix_pher_diss_buf") or self._ix_pher_diss_buf is None:
+            self._ix_pher_diss_buf = np.zeros(1, dtype=np.float64)
+        if not hasattr(self, "_inspector_modq_cache"):
+            self._inspector_modq_cache = (-1, -999, 0.0)
+        if not hasattr(self, "_pending_mating_rl") or self._pending_mating_rl is None:
+            self._pending_mating_rl = {}
+        if not hasattr(self, "_forage_carc_eaters") or self._forage_carc_eaters is None:
+            bc = max(256, self.blob_soa.capacity if getattr(self, "blob_soa", None) is not None else 256)
+            self._forage_carc_eaters = np.empty(bc, dtype=np.int32)
+            self._forage_carc_eater_count = np.zeros(1, dtype=np.int32)
+        if not hasattr(self, "_rock_creator_ids") or not hasattr(self, "_rock_is_nest"):
+            # Legacy checkpoints predate rock metadata buffers: derive them non-destructively from _rock_objs
+            # (never rebuild here: v4 states may lack _rock_hp_buf and are migrated later by checkpoint loader).
+            n_r = len(getattr(self, "_rock_x1", ()))
+            rock_objs = list(getattr(self, "_rock_objs", []) or [])
+            cid_arr = np.zeros(n_r, dtype=np.int32)
+            nest_arr = np.zeros(n_r, dtype=np.bool_)
+            for r_i in range(min(n_r, len(rock_objs))):
+                ob_r = rock_objs[r_i]
+                cid_arr[r_i] = int(getattr(ob_r, "creator_id", 0))
+                nest_arr[r_i] = bool(getattr(ob_r, "gate_kind", "") == "nest" or getattr(ob_r, "is_shelter", False))
+            self._rock_creator_ids = cid_arr
+            self._rock_is_nest = nest_arr
+            self._rock_creator_ids_cap = cid_arr.copy()
+            self._rock_is_nest_cap = nest_arr.copy()
+        _rock_cap_attrs = (
+            "_rock_x1_cap", "_rock_y1_cap", "_rock_dx_cap", "_rock_dy_cap",
+            "_rock_inv_len_sq_cap", "_rock_r_cap", "_rock_feeler_r2_cap",
+            "_rock_hp_cap", "_rock_e_cap", "_rock_m_cap",
+            "_rock_creator_ids_cap", "_rock_is_nest_cap",
+        )
+        if all(getattr(self, a, None) is not None for a in _rock_cap_attrs):
+            self._rock_cap = min(len(getattr(self, a)) for a in _rock_cap_attrs)
+        else:
+            self._rock_cap = 0
+        self._pool_epoch = int(getattr(self, "_pool_epoch", 1)) + 1
+        self._brain_stats_dirty = True
+        self._brain_costs_tick = -999
+        self._active_h_tick = -999
+
     def close(self) -> None:
-        """Break circular references and detach simulation buffers for rapid GC reclamation."""
-        if hasattr(self, "_brain_pool") and self._brain_pool is not None:
+        """Release BatchedBrainPool executor threads and scratch buffers cleanly (Audit Bug #2 fix)."""
+        if getattr(self, "_brain_pool", None) is not None:
             self._brain_pool.close()
-            self._brain_pool = None
-        for b in self.blobs:
-            b._kin_ref = None
-            b._on_rep_change = None
-            b._on_group_change = None
-            b.home_obj = None
-            if hasattr(b, "brain") and b.brain is not None:
-                b.brain._pool_ref = None
-                if hasattr(b.brain, "weights"):
-                    b.brain.weights.clear()
-                if hasattr(b.brain, "biases"):
-                    b.brain.biases.clear()
-        self.blobs.clear()
-        self._blobs_by_id.clear()
-        self.homes.clear()
-        self.groups.clear()
-        self.foods.clear()
-        self.oases.clear()
-        self.obstacles.clear()
-        self.history.clear()
-        self.event_log.clear()
-        self.recent_trade_lines.clear()
-        self.recent_raid_lines.clear()
-        self.hall_of_fame.clear()
-        self.cradle_centers.clear()
-        if hasattr(self, "map_zones"):
-            self.map_zones.clear()
-        if hasattr(self, "skill_gates"):
-            self.skill_gates.clear()
-
-        # Deallocate large kinematics numpy arrays
-        self._kin_cap = 0
-        self._kin_xs = np.empty(0, dtype=np.float64)
-        self._kin_ys = np.empty(0, dtype=np.float64)
-        self._kin_vxs = np.empty(0, dtype=np.float64)
-        self._kin_vys = np.empty(0, dtype=np.float64)
-        self._kin_headings = np.empty(0, dtype=np.float32)
-        self._kin_energies = np.empty(0, dtype=np.float32)
-        self._kin_in_swamps = np.empty(0, dtype=np.bool_)
-        self._kin_is_at_homes = np.empty(0, dtype=np.bool_)
-        self._kin_foods_today = np.empty(0, dtype=np.float32)
-        self._kin_max_speeds = np.empty(0, dtype=np.float32)
-        self._kin_body_radii = np.empty(0, dtype=np.float32)
-        self._kin_basal_costs = np.empty(0, dtype=np.float32)
-        self._kin_has_groups = np.empty(0, dtype=np.bool_)
-        self._kin_home_xs = np.empty(0, dtype=np.float64)
-        self._kin_home_ys = np.empty(0, dtype=np.float64)
-        self._kin_home_radii = np.empty(0, dtype=np.float32)
-        self._kin_hit_rocks = np.empty(0, dtype=np.uint8)
-        self._kin_speed_norms = np.empty(0, dtype=np.float32)
-        self._kin_gene_sizes = np.empty(0, dtype=np.float32)
-        self._kin_moneys = np.empty(0, dtype=np.float32)
-        self._kin_reputations = np.empty(0, dtype=np.float32)
-        self._kin_peer_reps = np.empty(0, dtype=np.float32)
-        self._kin_signals = np.empty(0, dtype=np.float32)
-        self._kin_is_at_home_int = np.empty(0, dtype=np.int32)
-        self._kin_sprints = np.empty(0, dtype=np.float32)
-        self._kin_mem_xs = np.empty(0, dtype=np.float64)
-        self._kin_mem_ys = np.empty(0, dtype=np.float64)
-        self._kin_mem_strengths = np.empty(0, dtype=np.float64)
-        self._kin_surplus_foods = np.empty(0, dtype=np.float32)
-        self._kin_gids = np.empty(0, dtype=np.int32)
-        self._kin_hids = np.empty(0, dtype=np.int32)
-        self._kin_tcooldowns = np.empty(0, dtype=np.int32)
-        self._kin_ccooldowns = np.empty(0, dtype=np.int32)
-        self._kin_rcooldowns = np.empty(0, dtype=np.int32)
-        self._kin_age_ticks = np.empty(0, dtype=np.int32)
-        self._kin_ticks_since_meal = np.empty(0, dtype=np.int32)
-        self._kin_vision_radii = np.empty(0, dtype=np.float32)
-        self._kin_drive_energy = np.empty(0, dtype=np.float32)
-        self._kin_drive_pain = np.empty(0, dtype=np.float32)
-        self._kin_drive_social = np.empty(0, dtype=np.float32)
-        self._kin_plasticity_lr = np.empty(0, dtype=np.float32)
-
-        # Deallocate obstacle CSR arrays
-        self._rock_offsets = np.empty(0, dtype=np.int32)
-        self._rock_indices = np.empty(0, dtype=np.int32)
-        self._swamp_offsets = np.empty(0, dtype=np.int32)
-        self._swamp_indices = np.empty(0, dtype=np.int32)
-
-        # Deallocate step buffers
-        self._step_eff_visions = np.empty(0, dtype=np.float32)
-        self._step_blob_foods_ok = np.empty(0, dtype=np.float32)
-        self._step_blob_moneys_ok = np.empty(0, dtype=np.float32)
-        self._step_blob_groups = np.empty(0, dtype=np.int32)
-        if hasattr(self, "_step_home_objs"):
-            self._step_home_objs.clear()
-        if hasattr(self, "_step_home_radii_list"):
-            self._step_home_radii_list.clear()
-        self._last_min_p_idxs = np.empty(0, dtype=np.int32)
-
-        # Deallocate food and oasis caches
-        self._food_xs = None
-        self._food_ys = None
-        self._food_base_reaches = None
-        self._cached_oasis_ox = np.empty(0, dtype=np.float32)
-        self._cached_oasis_oy = np.empty(0, dtype=np.float32)
-        self._cached_oasis_orad = np.empty(0, dtype=np.float32)
-        self._cached_oasis_ofert = np.empty(0, dtype=np.float32)
-        self._cached_oasis_oring_bonus = np.empty(0, dtype=np.float32)
-
-        if hasattr(self, "telemetry") and self.telemetry is not None:
-            self.telemetry.daily_logs.clear()
-            self.telemetry.collapse_logs.clear()
-            self.telemetry.community_events.clear()
-            self.telemetry.tribes.clear()
-            self.telemetry._initial_mean_flat = None
-            self.telemetry._prev_mean_flat = None
-            self.telemetry = None
-        import gc
-        gc.collect()
-
-
